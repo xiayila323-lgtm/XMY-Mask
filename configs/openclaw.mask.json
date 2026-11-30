@@ -1,0 +1,52 @@
+{
+  "gateway": {"mode": "local", "bind": "loopback"},
+  "agents": {
+    "ownership": "explicit",
+    "defaults": {
+      "workspace": "__WORKSPACE__",
+      "systemAgent": {"agentId": "mask"},
+      "skipBootstrap": true
+    },
+    "entries": {
+      "mask": {
+        "name": "享梦游马斯克",
+        "workspace": "__WORKSPACE__",
+        "identity": {"name": "享梦游马斯克"},
+        "skills": ["xmy-office", "xmy-professional"]
+      }
+    }
+  },
+  "session": {"dmScope": "per-account-channel-peer"},
+  "tools": {
+    "profile": "coding",
+    "alsoAllow": ["web_search", "web_fetch", "xmy_mask_capabilities", "xmy_mask_dispatch"],
+    "deny": ["exec", "process", "gateway", "plugins", "openclaw", "nodes", "sessions_send", "sessions_spawn", "browser"],
+    "fs": {"workspaceOnly": true},
+    "sessions": {"visibility": "self"},
+    "agentToAgent": {"enabled": false},
+    "gatewayPolicy": {
+      "allow": [
+        "read", "write", "edit", "pdf", "web_search", "web_fetch", "memory_get", "memory_search",
+        "automations", "xmy_mask_capabilities", "xmy_mask_dispatch"
+      ],
+      "actions": {"automations": ["status", "list", "get", "add", "update", "remove", "run", "runs"]},
+      "automations": {"scope": "caller", "allowCommandJobs": false}
+    }
+  },
+  "commands": {
+    "native": false,
+    "nativeSkills": false,
+    "text": false,
+    "config": false,
+    "plugins": false,
+    "allowFrom": {"openclaw-weixin": []}
+  },
+  "plugins": {
+    "allow": ["openclaw-weixin", "xmy-mask-native"],
+    "load": {"paths": []},
+    "entries": {
+      "openclaw-weixin": {"enabled": true},
+      "xmy-mask-native": {"enabled": true, "config": {}}
+    }
+  }
+}

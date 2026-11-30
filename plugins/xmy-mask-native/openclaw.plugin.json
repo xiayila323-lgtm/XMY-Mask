@@ -1,0 +1,32 @@
+{
+  "id": "xmy-mask-native",
+  "name": "XMY Mask Native",
+  "version": "0.2.0",
+  "contracts": {"tools": ["xmy_mask_capabilities", "xmy_mask_dispatch"]},
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "binding": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["accountId", "peerId"],
+        "properties": {
+          "accountId": {"type": "string", "minLength": 1},
+          "peerId": {"type": "string", "minLength": 1},
+          "principalId": {"type": "string", "minLength": 1}
+        }
+      },
+      "companyOrigin": {"type": "string"},
+      "capture": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["authorized", "directory"],
+        "properties": {
+          "authorized": {"type": "boolean"},
+          "directory": {"type": "string", "minLength": 1}
+        }
+      }
+    }
+  }
+}

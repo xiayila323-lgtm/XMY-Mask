@@ -1,0 +1,19 @@
+{
+  "mcp": {
+    "servers": {
+      "xmy-office-docs": {
+        "enabled": false,
+        "url": "https://mcp.example.invalid/mcp",
+        "transport": "streamable-http",
+        "connectionTimeoutMs": 5000,
+        "requestTimeoutMs": 20000,
+        "toolFilter": {
+          "include": [
+            "search",
+            "read_*"
+          ]
+        }
+      }
+    }
+  }
+}

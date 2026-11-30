@@ -1,0 +1,8 @@
+{
+  "id": "xmy-mask-opc-docs",
+  "name": "XMY Mask OPC Docs",
+  "version": "0.1.0",
+  "contracts": {"tools": ["xmy_opc_read_docs"]},
+  "toolMetadata": {"xmy_opc_read_docs": {"optional": true}},
+  "configSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+}
