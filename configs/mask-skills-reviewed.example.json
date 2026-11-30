@@ -1,0 +1,15 @@
+{
+  "agents": {
+    "entries": {
+      "mask": {
+        "skills": [
+          "xmy-office",
+          "diagram-maker",
+          "weather",
+          "knowledge-capture",
+          "knowledge-recall"
+        ]
+      }
+    }
+  }
+}
