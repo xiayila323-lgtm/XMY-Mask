@@ -11,6 +11,7 @@
 | 试点运维和同步脚本 | [scripts](scripts) |
 | 开发进展和验收范围 | [实现与验收](docs/native-mask.md) · [变更记录](CHANGELOG.md) |
 | 66 项 Skill 盘点、缺项与实测 | [能力清单](docs/skill-audit.md) · [验证记录](docs/skill-audit-validation.md) |
+| 微信回复、主动提醒和异常处理 | [微信体验与验收](docs/mask-wechat-experience.md) |
 
 ## 验证
 

@@ -1,5 +1,7 @@
 import { createCompanyClient } from './company.mjs';
 import { openJournal } from './journal.mjs';
+import { openProactive } from './proactive.mjs';
+import { privateReporter, wechatOutputHook } from '../../services/mask-weixin/output.mjs';
 
 const channel = 'openclaw-weixin';
 
@@ -24,6 +26,45 @@ function parcel(result) {
   return { content: [{ type: 'text', text: JSON.stringify(result) }] };
 }
 
+function notificationTool(proactive, binding) {
+  return {
+    name: 'xmy_mask_notifications',
+    label: '我的主动提醒',
+    description: '查看、建立或停止给当前微信主理人的提醒。使用已确认的任务、目标或偏好作为依据。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['action'],
+      properties: {
+        action: { enum: ['status', 'configure', 'add', 'cancel'] },
+        preferences: {
+          type: 'object', additionalProperties: false,
+          properties: {
+            enabled: { type: 'boolean' }, pauseUntil: { type: ['integer', 'null'] }, timeZone: { type: 'string' },
+            quietStart: { type: ['string', 'null'] }, quietEnd: { type: ['string', 'null'] },
+            maxPerDay: { type: 'integer' }, minIntervalMinutes: { type: 'integer' },
+          },
+        },
+        kind: { enum: ['reminder', 'followup', 'completion', 'recommendation', 'advice'] },
+        dueAt: { type: 'integer', description: 'Unix milliseconds with the owner’s local time already resolved' },
+        text: { type: 'string' }, basis: { type: 'string' }, artifact: { type: 'string' }, id: { type: 'string' },
+      },
+    },
+    execute: async (_callId, args) => {
+      const store = openProactive(proactive.directory, binding, proactive.workspace);
+      try {
+        if (args.action === 'status') return parcel(store.status());
+        if (args.action === 'configure') return parcel(store.configure(args.preferences ?? {}));
+        if (args.action === 'add') return parcel(store.add(args));
+        if (args.action === 'cancel' && typeof args.id === 'string') return parcel({ cancelled: store.cancel(args.id) });
+        throw new Error('Invalid notification operation');
+      } finally {
+        store.close();
+      }
+    },
+  };
+}
+
 export default {
   id: 'xmy-mask-native',
   name: 'XMY Mask Native',
@@ -31,6 +72,14 @@ export default {
   register(api) {
     const config = api.pluginConfig ?? {};
     const binding = config.binding;
+    if (config.outputGuard?.directory && binding?.accountId && binding.peerId) {
+      const report = privateReporter(config.outputGuard.directory);
+      api.on('message_sending', (event, context) => wechatOutputHook(event, context, binding, report));
+      api.on('message_sent', (event, context) => {
+        if (context.channelId !== channel || !matches(context.accountId, event.to, binding) || event.success) return;
+        report({ source: 'message-sent', code: 'DELIVERY_FAILED', diagnostic: event.error ?? 'No delivery receipt' });
+      });
+    }
     const company = createCompanyClient({
       endpoint: config.companyOrigin,
       credential: process.env.XMY_MASK_COMPANY_SERVICE_KEY,
@@ -86,7 +135,9 @@ export default {
       },
       execute: async (callId, args) => parcel(await company.dispatch(args.capabilityId, args.query, callId)),
     };
-    for (const tool of [catalog, dispatch]) {
+    const tools = [catalog, dispatch];
+    if (config.proactive && binding?.accountId && binding.peerId) tools.push(notificationTool(config.proactive, binding));
+    for (const tool of tools) {
       api.registerTool((context) => trustedToolContext(context, binding) ? tool : null,
         { name: tool.name, optional: true });
     }

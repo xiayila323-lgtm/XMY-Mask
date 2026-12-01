@@ -1,8 +1,8 @@
 {
   "id": "xmy-mask-native",
   "name": "XMY Mask Native",
-  "version": "0.2.0",
-  "contracts": {"tools": ["xmy_mask_capabilities", "xmy_mask_dispatch"]},
+  "version": "0.2.1",
+  "contracts": {"tools": ["xmy_mask_capabilities", "xmy_mask_dispatch", "xmy_mask_notifications"]},
   "configSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -18,6 +18,23 @@
         }
       },
       "companyOrigin": {"type": "string"},
+      "outputGuard": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["directory"],
+        "properties": {
+          "directory": {"type": "string", "minLength": 1}
+        }
+      },
+      "proactive": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["directory", "workspace"],
+        "properties": {
+          "directory": {"type": "string", "minLength": 1},
+          "workspace": {"type": "string", "minLength": 1}
+        }
+      },
       "capture": {
         "type": "object",
         "additionalProperties": false,

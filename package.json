@@ -1,13 +1,13 @@
 {
   "name": "xmy-mask",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "private": true,
   "type": "module",
   "engines": {
     "node": ">=24"
   },
   "scripts": {
-    "test": "node --test tests/native-mask.test.mjs tests/opc-docs.test.mjs",
+    "test": "node --test",
     "check:publish": "node scripts/check-publish.mjs",
     "sync:mask": "node scripts/sync-mask.mjs"
   }
