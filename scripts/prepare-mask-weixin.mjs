@@ -63,7 +63,7 @@ export function prepareMaskWeixin(source, destination, gatewayEntry) {
       ['import path from "node:path";',
         'import path from "node:path";\nimport { fileURLToPath } from "node:url";\nimport { maskDirect, verifiedSharedWechatIngress } from "../../../experience.mjs";\nimport { sharedWechatManagesAccount } from "../../../shared-identities.mjs";\nimport { projectManagedMaskTurn } from "../../../managed-turn.mjs";\nimport { resolveIdentity, runtimeEnv } from "../../../shared-resolver.mjs";'],
       ['import { sendWeixinErrorNotice } from "./error-notice.js";',
-        'import { sendWeixinErrorNotice } from "./error-notice.js";\nimport { guardReplyPayload, providerFailureNotice, runWithWechatReply, wechatReplyMediaDirectory } from "../../../mask-output.mjs";'],
+        'import { sendWeixinErrorNotice } from "./error-notice.js";\nimport { guardReplyPayload, providerFailureNotice, runWithWechatReply } from "../../../mask-output.mjs";'],
       ['import { getActiveQuoteMediaSubdir, getQuoteStore } from "./quote-store.js";',
         'import { getActiveQuoteMediaSubdir, getQuoteStore, resolveQuoteMediaSubdir } from "./quote-store.js";'],
       ['export async function processOneMessage(full, deps) {',
@@ -109,7 +109,7 @@ async function processVerifiedMessage(full, deps, sharedIngress) {`],
       ['                            filePath = new URL(mediaUrl).pathname;',
         '                            filePath = sharedIngress ? fileURLToPath(mediaUrl) : new URL(mediaUrl).pathname;'],
       ['filePath = await downloadRemoteImageToTemp(mediaUrl, MEDIA_OUTBOUND_TEMP_DIR);',
-        'filePath = await downloadRemoteImageToTemp(mediaUrl,\n                            sharedIngress ? wechatReplyMediaDirectory(runtimeEnv) : MEDIA_OUTBOUND_TEMP_DIR,\n                            Boolean(sharedIngress));'],
+        'filePath = await downloadRemoteImageToTemp(mediaUrl, MEDIA_OUTBOUND_TEMP_DIR, Boolean(sharedIngress));'],
       ['    logger.debug(`dispatchReplyFromConfig: starting agentId=${route.agentId ?? "(none)"}`);\n    try {',
         `    logger.debug(\`dispatchReplyFromConfig: starting agentId=\${route.agentId ?? "(none)"}\`);
     try {
@@ -156,13 +156,11 @@ async function sendOwnedMedia(params, filePath) {
     ])],
     [upload, transform(join(source, upload), [
       ['export async function downloadRemoteImageToTemp(url, destDir) {',
-        'export async function downloadRemoteImageToTemp(url, destDir, managed = false) {\n    if (managed) {\n        const { loadWebMediaRaw } = await import("openclaw/plugin-sdk/web-media");\n        const media = await loadWebMediaRaw(url, { maxBytes: 100 * 1024 * 1024 });\n        return saveRemoteMedia(media.buffer, media.contentType, url, destDir);\n    }'],
-      ['    await fs.mkdir(destDir, { recursive: true });\n    const ext = getExtensionFromContentTypeOrUrl(res.headers.get("content-type"), url);',
-        '    return saveRemoteMedia(buf, res.headers.get("content-type"), url, destDir);\n}\nasync function saveRemoteMedia(buf, contentType, url, destDir) {\n    await fs.mkdir(destDir, { recursive: true });\n    const ext = getExtensionFromContentTypeOrUrl(contentType, url);'],
+        'export async function downloadRemoteImageToTemp(url, destDir, managed = false) {\n    if (managed) {\n        const { saveMediaSource } = await import("openclaw/plugin-sdk/media-store");\n        const { stageWechatRemoteAttachment } = await import("../../../mask-output.mjs");\n        return stageWechatRemoteAttachment(url, saveMediaSource);\n    }'],
     ])],
     [channel, transform(join(source, channel), [
       ['import path from "node:path";',
-        'import path from "node:path";\nimport { fileURLToPath } from "node:url";\nimport { managedWechatOutbound, runWithVerifiedWechatReminder, wechatReplyMediaDirectory } from "../../mask-output.mjs";\nimport { consumeSharedReminderPermit } from "../../proactive.mjs";\nimport { resolveIdentity, runtimeEnv } from "../../shared-resolver.mjs";'],
+        'import path from "node:path";\nimport { fileURLToPath } from "node:url";\nimport { managedWechatOutbound, runWithVerifiedWechatReminder } from "../../mask-output.mjs";\nimport { consumeSharedReminderPermit } from "../../proactive.mjs";\nimport { resolveIdentity, runtimeEnv } from "../../shared-resolver.mjs";'],
       ['    if (!params.contextToken) {\n        aLog.warn(`sendWeixinOutbound: contextToken missing',
         `    return runWithVerifiedWechatReminder({
         accountId: account.accountId, to: params.to, token: account.token,
@@ -174,15 +172,10 @@ async function sendVerifiedWeixinOutbound(params, account, aLog) {
     if (!params.contextToken) {
         aLog.warn(\`sendWeixinOutbound: contextToken missing`],
       ['            const mediaUrl = ctx.mediaUrl;',
-        `            const mediaUrl = ctx.mediaUrl;
-            const sharedMode = managedWechatOutbound(runtimeEnv.getActiveOpenClawConfig() ?? ctx.cfg, account.accountId);
-            const sharedFileUrl = sharedMode && mediaUrl?.startsWith("file://");`],
-      ['            if (mediaUrl && (isLocalFilePath(mediaUrl) || isRemoteUrl(mediaUrl))) {',
-        '            if (mediaUrl && (sharedFileUrl || isLocalFilePath(mediaUrl) || isRemoteUrl(mediaUrl))) {'],
-      ['                if (isLocalFilePath(mediaUrl)) {\n                    filePath = resolveLocalPath(mediaUrl);',
-        '                if (sharedFileUrl || isLocalFilePath(mediaUrl)) {\n                    filePath = sharedFileUrl ? fileURLToPath(mediaUrl) : resolveLocalPath(mediaUrl);'],
+        `            const sharedMode = managedWechatOutbound(runtimeEnv.getActiveOpenClawConfig() ?? ctx.cfg, account.accountId);
+            const mediaUrl = sharedMode && ctx.mediaUrl?.startsWith("file://") ? fileURLToPath(ctx.mediaUrl) : ctx.mediaUrl;`],
       ['filePath = await downloadRemoteImageToTemp(mediaUrl, MEDIA_OUTBOUND_TEMP_DIR);',
-        'filePath = await downloadRemoteImageToTemp(mediaUrl,\n                        sharedMode ? wechatReplyMediaDirectory(runtimeEnv) : MEDIA_OUTBOUND_TEMP_DIR, sharedMode);'],
+        'filePath = await downloadRemoteImageToTemp(mediaUrl, MEDIA_OUTBOUND_TEMP_DIR, sharedMode);'],
     ])],
     [api, transform(join(source, api), [
       ['export async function sendMessage(params) {',

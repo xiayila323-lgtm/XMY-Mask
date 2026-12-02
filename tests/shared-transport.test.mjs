@@ -2,11 +2,12 @@ import { createHash } from 'node:crypto';
 import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { deepEqual, equal, throws } from 'node:assert/strict';
+import { deepEqual, equal, rejects, throws } from 'node:assert/strict';
 import { test } from 'node:test';
 import { verifiedSharedWechatIngress } from '../services/mask-weixin/experience.mjs';
 import {
   guardWechatRequest, runWithVerifiedWechatReminder, runWithWechatAttachment, runWithWechatReply,
+  stageWechatRemoteAttachment,
 } from '../services/mask-weixin/output.mjs';
 
 const accounts = [
@@ -126,6 +127,37 @@ test('outbound attachment allows only an ordinary file below the matching princi
   throws(() => as(0, () => guard(fileRequest(a))), /attachment/i);
   deepEqual(as(0, () => attach(a, () => guard(fileRequest(a)))), fileRequest(a).body);
   throws(() => as(0, () => attach(a, () => guard(fileRequest(b)))), /different WeChat reply receiver/i);
+});
+
+test('only the active reply can send the exact file staged by native remote media storage', async t => {
+  const { state, attach, as, packets: [a, b] } = fixture(t);
+  const url = 'https://example.com/report.pdf';
+  const owner = createHash('sha256').update(accounts[0].principalId).digest('hex');
+  const directory = join(state, 'media', 'outbound', 'weixin', owner);
+  const downloaded = join(directory, 'report.pdf');
+  const unrelated = join(directory, 'unrelated.pdf');
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(unrelated, 'other download');
+  let fetches = 0;
+  const saveMediaSource = async (source, headers, subdir, maxBytes) => {
+    fetches++;
+    deepEqual([source, headers, subdir, maxBytes], [url, undefined, 'outbound/weixin/' + owner, 100 * 1024 * 1024]);
+    writeFileSync(downloaded, 'native download');
+    return { path: downloaded };
+  };
+  const packet = { ...a, filePath: downloaded };
+  await rejects(stageWechatRemoteAttachment(url, saveMediaSource), /verified WeChat attachment origin/i);
+  await as(0, async () => {
+    await rejects(stageWechatRemoteAttachment('file:///report.pdf', saveMediaSource), /HTTP\(S\)/i);
+    equal(await stageWechatRemoteAttachment(url, saveMediaSource), downloaded);
+    equal(attach(packet), downloaded);
+    throws(() => attach({ ...a, filePath: unrelated }), /attachment/i);
+    throws(() => as(1, () => attach({ ...b, filePath: downloaded })), /attachment/i);
+    throws(() => as(0, () => attach(packet)), /attachment/i);
+    writeFileSync(downloaded, 'bytes changed after staging');
+    throws(() => attach(packet), /attachment/i);
+  });
+  equal(fetches, 1);
 });
 
 test('a background WeChat send requires an exactly matched single-use reminder permit', t => {
