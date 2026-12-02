@@ -87,6 +87,24 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     }
   }
 
+  function normalizeReplyMedia(event, context) {
+    const sessionKey = event.sessionKey ?? context.sessionKey;
+    if ((event.channel ?? context.channelId) !== channel || !sessionKey?.startsWith(prefix)) return;
+    const payload = event.payload;
+    const isFileUrl = value => typeof value === 'string' && value.startsWith('file://');
+    if (![payload.mediaUrl, ...(payload.mediaUrls ?? [])].some(isFileUrl)) return;
+    const localPath = value => isFileUrl(value) ? fileURLToPath(value) : value;
+    try {
+      return { payload: {
+        ...payload,
+        ...(payload.mediaUrl && { mediaUrl: localPath(payload.mediaUrl) }),
+        ...(payload.mediaUrls && { mediaUrls: payload.mediaUrls.map(localPath) }),
+      } };
+    } catch {
+      return cancel;
+    }
+  }
+
   async function sending(event, ctx) {
     if (ctx.channelId !== channel || !ctx.accountId || typeof event.to !== 'string' || !event.to) return;
     const config = current();
@@ -124,7 +142,9 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
       // Queued replies use the core delivery hook before Tencent calls this again
       // without a session key. Carry only the exact, rendered reply to its paired peer.
       if (preparedByCore && !directReply) {
-        const rendered = await renderWechatText(safe.content ?? '');
+        // Tencent's sendMedia keeps its caption; sendText filters Markdown.
+        const body = safe.content ?? '';
+        const rendered = media.length ? body : await renderWechatText(body);
         if (approvedReplies.size >= 512) approvedReplies.delete(approvedReplies.keys().next().value);
         approvedReplies.set(permitId(rendered), Date.now() + 30_000);
       }
@@ -135,5 +155,5 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     }
   }
 
-  return { reply, memoryOwner, sending, sent: reminders.sent };
+  return { reply, memoryOwner, normalizeReplyMedia, sending, sent: reminders.sent };
 }

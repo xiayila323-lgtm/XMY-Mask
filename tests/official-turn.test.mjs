@@ -3,13 +3,14 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createOfficialWechatTurn } from '../services/mask-weixin/official-turn.mjs';
 import { createPersonalTools } from '../plugins/xmy-mask-native/personal-data.mjs';
 
 const channel = 'openclaw-weixin';
 const key = (account, sender) => ['agent', 'mask', channel, account, 'direct', sender].join(':');
 
-function fixture() {
+function fixture(renderWechatText) {
   const state = mkdtempSync(join(tmpdir(), 'mask-native-chat-'));
   const publicWorkspace = join(state, 'public');
   mkdirSync(publicWorkspace);
@@ -41,7 +42,7 @@ function fixture() {
   };
   const hooks=createOfficialWechatTurn({stateDirectory:state,current:()=>cfg,session,
     route:({accountId,peer})=>({agentId:'mask',sessionKey:key(accountId,peer.id)}),
-    resolve:()=>undefined});
+    resolve:()=>undefined, renderWechatText});
   const incoming=(id,overrides={})=>{
     const sender='peer-'+id;
     const ctx={AccountId:id,From:sender,To:sender,OriginatingTo:sender,OriginatingChannel:channel,
@@ -133,4 +134,30 @@ test('the native reply attachment stays inside its verified session workspace', 
   assert.equal(await send(a),undefined);
   assert.deepEqual(await send(b),{cancel:true});
   assert.deepEqual(await send('https://example.test/raw-url'),{cancel:true});
+});
+
+test('queued media uses the original caption through Tencent sendMedia', async () => {
+  const f = fixture(text => text.replaceAll('**', ''));
+  await f.incoming('one');
+  const path = join(f.saved.get(key('one', 'peer-one')).spawnedCwd, 'owned.txt');
+  writeFileSync(path, 'owned by one');
+  const final = { channelId: channel, accountId: 'one' };
+  const preflight = { ...final, conversationId: 'peer-one', sessionKey: key('one', 'peer-one') };
+  const event = { to: 'peer-one', content: '**文件**', metadata: { channel, accountId: 'one', mediaUrls: [path] } };
+  assert.equal(await f.hooks.sending(event, preflight), undefined);
+  assert.equal(await f.hooks.sending(event, final), undefined);
+  assert.deepEqual(await f.hooks.sending(event, final), { cancel: true });
+});
+
+test('owned native reply paths reach Tencent without a file URI', async () => {
+  const f = fixture();
+  await f.incoming('one');
+  const path = join(f.saved.get(key('one', 'peer-one')).spawnedCwd, '办公 文件.docx');
+  const url = pathToFileURL(path).href;
+  const payload = { text: '文件', mediaUrl: url, mediaUrls: [url] };
+  const context = { channelId: channel, sessionKey: key('one', 'peer-one') };
+  assert.deepEqual(f.hooks.normalizeReplyMedia({ payload }, context), {
+    payload: { text: '文件', mediaUrl: path, mediaUrls: [path] },
+  });
+  assert.equal(f.hooks.normalizeReplyMedia({ payload }, { ...context, channelId: 'webchat' }), undefined);
 });

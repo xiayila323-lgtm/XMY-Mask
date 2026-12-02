@@ -11,7 +11,8 @@
       "mask": {
         "name": "享梦游马斯克",
         "workspace": "__WORKSPACE__",
-        "identity": {"name": "享梦游马斯克"}
+        "identity": {"name": "享梦游马斯克"},
+        "memory": {"search": {"rememberAcrossConversations": false}}
       }
     }
   },

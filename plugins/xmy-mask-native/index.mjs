@@ -137,6 +137,7 @@ function registerShared(api, config) {
       route: resolveAgentRoute,
       report: privateReporter(config.outputGuard?.directory ?? join(stateDirectory, 'private-output')),
       async renderWechatText(text) {
+        // Match Tencent's sendText output when authorizing the final delivery hook.
         if (!stockPackage) return text;
         markdownModule ??= import(pathToFileURL(join(stockPackage, 'dist/src/messaging/markdown-filter.js')));
         const { StreamingMarkdownFilter } = await markdownModule;
@@ -145,6 +146,7 @@ function registerShared(api, config) {
       },
     });
     api.on('reply_dispatch', stock.reply, { eligibleDispatchKinds: ['agent'] });
+    api.on('reply_payload_sending', stock.normalizeReplyMedia);
     api.on('message_sending', stock.sending);
     api.on('message_sent', stock.sent);
   } else {
