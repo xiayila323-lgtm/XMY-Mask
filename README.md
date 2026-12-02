@@ -22,11 +22,19 @@
 npm test
 ```
 
-`xmy-mask-opc-docs` 是现在共享 Gateway 使用的 OPC 文档读取插件，只读取已指定的文档 URL。`xmy-mask-native` 提供单独试点的调用授权、业务适配、采集钩子和本地队列。公司服务的地址、凭证和生产授权由目标环境配置，见 [公司后台接口草案](docs/company-api.md)。
+`xmy-mask-opc-docs` 是共享 Gateway 使用的 OPC 文档读取插件，只读取已指定的文档 URL。`xmy-mask-native` 在同一套 Gateway 上提供微信身份识别、个人数据隔离、业务适配和本地队列。公司服务的地址、凭证和生产授权由目标环境配置，见 [公司后台接口草案](docs/company-api.md)。
 
-## 模板使用
+## 本机开发
 
-- [桌面 Knowledge](configs/desktop-knowledge.example.json) 是 `mask` 的工具权限片段。前提是 Gateway 已选择 `knowledge` 记忆引擎。将 `__DESKTOP_PROFILE_ID__` 替换为 Gateway 确认的桌面身份，按字段合并现有配置，并在真实会话验收权限和存取。
+本机开发使用现有 Gateway 和 `mask`。工具、Skill、插件、命令和审批使用安装版 OpenClaw 的原生策略。可选插件工具按需通过 `tools.alsoAllow` 注册。调整时先备份实际配置，再通过原生配置接口按字段更新。部署到生产前，单独制定并验证生产权限。
+
+多主理人验证使用显式 `managedAccountIds`，每个主理人使用各自授权的微信账号。只配置 `identityFile` 时，原生工作区和跨会话召回仍继承原配置。当前独立记忆和应用层文件归属的验证范围有限，生产仍需验证原生宿主工具、会话与 Knowledge 的跨用户访问、旧绑定与受管绑定并存时的提醒，以及服务重启后的身份撤销。手机端四种办公文档的实传验收仍待完成。
+
+## 配置参考
+
+以下配置片段沿用原生权限。生产权限在部署时单独配置和验证。
+
+- [桌面 Knowledge](configs/desktop-knowledge.example.json) 注册可选的原生 Knowledge 工具。Gateway 选择 `knowledge` 后，按字段合并到现有配置，并以当前操作者身份验收存取。
 - 验收桌面长期偏好时，用 OpenClaw 桌面所有者的私聊确认 `knowledge_status` 返回 `scope: private`，然后用另一个所有者私聊查回。命令行调用可能落在会话分区，存入该分区的记录只随原会话可见。
 - [MCP](configs/mcp.example.json) 是禁用的 HTTPS 示例。登记受支持的服务和准许的工具后，再按实际身份授权并联调。凭证由目标环境的密钥机制提供。
 - [微信隔离试点](configs/openclaw.mask.json) 由 `scripts/Mask-WeChat.ps1` 用于建立独立测试状态。安装 [实机脚本所需依赖](docs/native-mask.md) 后，可在目标测试机用专用账号完成配置。

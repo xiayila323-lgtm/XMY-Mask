@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { weixinAdmission, trustedToolContext } from '../plugins/xmy-mask-native/index.mjs';
+import maskPlugin, { weixinAdmission, trustedToolContext } from '../plugins/xmy-mask-native/index.mjs';
 import { createCompanyClient } from '../plugins/xmy-mask-native/company.mjs';
 import { openJournal } from '../plugins/xmy-mask-native/journal.mjs';
 
@@ -22,6 +22,19 @@ test('only the exact enrolled WeChat account and peer may enter a dedicated Mask
   assert.equal(trustedToolContext({ ...authorizedTool, agentId: 'main' }, binding), false);
   assert.equal(trustedToolContext({ ...authorizedTool, agentAccountId: 'other' }, binding), false);
   assert.equal(trustedToolContext({ ...authorizedTool, requesterSenderId: undefined }, binding), false);
+});
+
+test('native Gateway can apply an action policy to the WeChat reminder tool', () => {
+  const tools = new Map();
+  maskPlugin.register({
+    pluginConfig: { binding, proactive: {} },
+    on() {},
+    registerTool(factory, { name }) { tools.set(name, factory(authorizedTool)); },
+  });
+  const { required, properties: { action } } = tools.get('xmy_mask_notifications').parameters;
+  assert.ok(required.includes('action'));
+  assert.equal(action.type, 'string');
+  assert.deepEqual(action.enum, ['status', 'configure', 'add', 'cancel']);
 });
 
 function company(responses) {

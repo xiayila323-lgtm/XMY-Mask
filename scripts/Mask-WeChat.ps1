@@ -61,9 +61,6 @@ if ($Action -eq 'prepare') {
             $config.agents.entries.mask.reasoningDefault = 'off'
             $config.messages = @{queue=@{mode='steer'};inbound=@{debounceMs=450}}
             $config.tools.alsoAllow += 'xmy_mask_notifications'
-            $config.tools.gatewayPolicy.allow += 'xmy_mask_notifications'
-            $config.tools.gatewayPolicy.actions.automations = @('status','list','get','runs')
-            $config.commands.restart = $false
         }
         New-Item -ItemType Directory -Path $workspace -Force | Out-Null
         foreach ($file in @('AGENTS.md','BOOTSTRAP.md','CAPABILITIES.md','IDENTITY.md','SOUL.md')) {
@@ -101,10 +98,6 @@ if ($Action -eq 'enroll') {
     if (!$existing) {
         $config.plugins.entries.'xmy-mask-native'.config.binding = @{accountId=$accountId;peerId=$account.userId}
         $config.bindings = @(@{agentId='mask';match=@{channel='openclaw-weixin';accountId=$accountId;peer=@{kind='direct';id=$account.userId}}})
-        if ($Experience) {
-            $config.commands.text = $true
-            $config.commands.allowFrom.'openclaw-weixin' = @($account.userId)
-        }
         Save-Config $config $true
     }
     Write-Output 'Enrollment recorded for this pilot. Start its dedicated Gateway after validation.'

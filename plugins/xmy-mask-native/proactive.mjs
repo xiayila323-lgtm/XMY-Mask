@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { principalFilesDirectory } from './personal-data.mjs';
 
 const actions = new Set(['reminder', 'followup', 'completion', 'recommendation', 'advice']);
 const defaultSettings = Object.freeze({
@@ -10,7 +11,10 @@ const defaultSettings = Object.freeze({
 });
 const hour = 3_600_000;
 const day = 24 * hour;
+const permitLifetime = 30_000;
 const hash = (data) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
+const identifier = (value) => typeof value === 'string' && value.length > 0 && !/[\s\u0000-\u001f\u007f]/u.test(value);
+export const skippedDelivery = Symbol('No notification was attempted');
 
 function localClock(now, timeZone) {
   const pieces = new Intl.DateTimeFormat('en-CA', {
@@ -46,12 +50,16 @@ function contained(root, candidate) {
   return Boolean(key) && !isAbsolute(key) && key !== '..' && !key.startsWith('../') && !key.startsWith('..\\');
 }
 
-function artifactVersion(workspace, filename) {
+function artifactVersion(workspace, filename, requireOwnedFile) {
   const name = resolve(workspace, filename);
-  if (isAbsolute(filename) || !contained(workspace, name)) throw new Error('Artifact must be inside the personal workspace');
+  if (isAbsolute(filename) || !contained(workspace, name) || (requireOwnedFile && /[:\u0000]/u.test(filename))) {
+    throw new Error('Artifact must be inside the personal workspace');
+  }
   try {
     const file = lstatSync(name);
-    if (!file.isFile() || !file.size || !contained(workspace, realpathSync(name))) return null;
+    if (!file.isFile() || !file.size) return null;
+    const canonical = realpathSync(name);
+    if (!contained(workspace, canonical) || (requireOwnedFile && (file.nlink !== 1 || relative(name, canonical)))) return null;
     return file.size + '/' + file.mtimeMs;
   } catch (error) {
     if (error.code === 'ENOENT') return null;
@@ -59,9 +67,88 @@ function artifactVersion(workspace, filename) {
   }
 }
 
+function ordinaryDirectory(directory) {
+  try {
+    mkdirSync(directory, { mode: 0o700 });
+  } catch (error) {
+    if (error?.code !== 'EEXIST') throw error;
+  }
+  if (!lstatSync(directory).isDirectory() || relative(directory, realpathSync(directory))) {
+    throw new Error('Expected an ordinary Mask state directory');
+  }
+  return directory;
+}
+
+function stateRoot(stateDirectory) {
+  if (!isAbsolute(stateDirectory) || !lstatSync(stateDirectory).isDirectory()) {
+    throw new Error('Expected the private Gateway state directory');
+  }
+  return realpathSync(stateDirectory);
+}
+
+function checkedDatabaseFile(directory) {
+  for (const name of ['proactive.sqlite', 'proactive.sqlite-wal', 'proactive.sqlite-shm', 'proactive.sqlite-journal']) {
+    const file = lstatSync(join(directory, name), { throwIfNoEntry: false });
+    if (file && (!file.isFile() || file.nlink !== 1)) throw new Error('Expected an ordinary Mask proactive database file');
+  }
+  return join(directory, 'proactive.sqlite');
+}
+
+function permitDigest(binding, contextToken, message) {
+  const peer = binding.fromUserId ?? binding.peerId;
+  const scope = [binding.principalId, binding.accountId, peer, binding.bindingVersion, binding.sessionKey, contextToken];
+  if (!scope.every(identifier) || typeof message !== 'string' || !message.trim() || message.length > 4000) {
+    throw new Error('A reminder needs an authenticated text delivery scope');
+  }
+  return hash([...scope, message]);
+}
+
+export function consumeSharedReminderPermit(stateDirectory, { binding, contextToken, message }) {
+  let db;
+  try {
+    const proof = permitDigest(binding, contextToken, message);
+    const directory = join(stateRoot(stateDirectory), 'proactive');
+    if (!lstatSync(directory).isDirectory() || relative(directory, realpathSync(directory))) return false;
+    const filename = checkedDatabaseFile(directory);
+    if (!lstatSync(filename).isFile()) return false;
+    db = new DatabaseSync(filename);
+    db.exec('PRAGMA busy_timeout=3000');
+    return db.prepare(`
+      DELETE FROM reminder_permits AS permit WHERE proof=? AND expires>?
+      AND EXISTS (SELECT 1 FROM notifications WHERE owner=permit.owner AND id=permit.notification AND status='sending')
+    `).run(proof, Date.now()).changes === 1;
+  } catch {
+    return false;
+  } finally {
+    db?.close();
+  }
+}
+
+export function openSharedProactive(stateDirectory, settings, binding) {
+  if (!identifier(binding?.principalId) || !identifier(binding.bindingVersion)) {
+    throw new Error('A verified principal and binding version are required');
+  }
+  const state = stateRoot(stateDirectory);
+  const directory = join(state, 'proactive');
+  if (settings?.directory !== directory) throw new Error('Expected a dedicated Mask proactive directory');
+  checkedDatabaseFile(ordinaryDirectory(directory));
+  const workspace = principalFilesDirectory(state, binding.principalId);
+  const principal = dirname(workspace);
+  for (const folder of [dirname(principal), principal, workspace]) ordinaryDirectory(folder);
+  return openProactive(directory, binding, workspace);
+}
+
 export function openProactive(directory, binding, workspace) {
   if (!binding?.accountId || !binding.peerId) throw new Error('A verified direct binding is required');
-  const owner = hash([binding.accountId, binding.peerId]);
+  let identity = [binding.accountId, binding.peerId];
+  const shared = Object.hasOwn(binding, 'bindingVersion');
+  if (shared) {
+    if (!identifier(binding.principalId) || !identifier(binding.bindingVersion)) {
+      throw new Error('A verified principal and binding version are required');
+    }
+    identity = [binding.principalId, binding.accountId, binding.peerId, binding.bindingVersion];
+  }
+  const owner = hash(identity);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const home = realpathSync(workspace);
   const db = new DatabaseSync(join(directory, 'proactive.sqlite'));
@@ -80,6 +167,16 @@ export function openProactive(directory, binding, workspace) {
   } catch (error) {
     db.close();
     throw error;
+  }
+  if (shared) {
+    try {
+      db.exec(`CREATE TABLE IF NOT EXISTS reminder_permits (
+        proof TEXT PRIMARY KEY, owner TEXT NOT NULL, notification TEXT NOT NULL, expires INTEGER NOT NULL
+      ) STRICT`);
+    } catch (error) {
+      db.close();
+      throw error;
+    }
   }
   const prefs = () => {
     const row = db.prepare('SELECT options FROM preferences WHERE owner=?').get(owner);
@@ -112,7 +209,7 @@ export function openProactive(directory, binding, workspace) {
     let selected;
     for (const item of ready) {
       if (item.artifact) {
-        const version = artifactVersion(home, item.artifact);
+        const version = artifactVersion(home, item.artifact, shared);
         if (!version || version === item.version) continue;
       }
       selected = item;
@@ -148,7 +245,7 @@ export function openProactive(directory, binding, workspace) {
         throw new Error('A notification needs a date, an explicit basis and an appropriate deliverable');
       }
       const id = hash([owner, kind, dueAt, text.trim(), basis.trim(), artifact ?? null]);
-      const version = artifact ? artifactVersion(home, artifact) : null;
+      const version = artifact ? artifactVersion(home, artifact, shared) : null;
       db.prepare('INSERT OR IGNORE INTO notifications (owner,id,kind,due,expires,text,basis,artifact,version) VALUES (?,?,?,?,?,?,?,?,?)')
         .run(owner, id, kind, dueAt, dueAt + 7 * day, text.trim(), basis.trim(), artifact ?? null, version);
       return { ...single(id), enabled: prefs().enabled };
@@ -162,6 +259,20 @@ export function openProactive(directory, binding, workspace) {
         events: db.prepare('SELECT id,kind,due,status,text,basis FROM notifications WHERE owner=? ORDER BY due DESC,id LIMIT 40').all(owner),
       };
     },
+    issueDeliveryPermit(notification, contextToken, message) {
+      if (!shared) throw new Error('A reminder permit requires a shared Mask binding');
+      const proof = permitDigest(binding, contextToken, message);
+      return transact(() => {
+        if (single(notification)?.status !== 'sending') return undefined;
+        const now = Date.now();
+        db.prepare('DELETE FROM reminder_permits WHERE expires<=?').run(now);
+        const issued = db.prepare('INSERT OR IGNORE INTO reminder_permits VALUES (?,?,?,?)').run(proof, owner, notification, now + permitLifetime);
+        return issued.changes === 1 ? proof : undefined;
+      });
+    },
+    discardDeliveryPermit(proof) {
+      return db.prepare('DELETE FROM reminder_permits WHERE owner=? AND proof=?').run(owner, proof).changes === 1;
+    },
     async tick(now, { hasContext, send, check = (work) => work() }) {
       const result = await check(() => transact(() => claim(now, hasContext)));
       const event = result.selected;
@@ -171,6 +282,11 @@ export function openProactive(directory, binding, workspace) {
         acknowledgement = await send(event);
       } catch {
         acknowledgement = undefined;
+      }
+      if (acknowledgement === skippedDelivery) {
+        db.prepare("UPDATE notifications SET status='pending',claimed=NULL WHERE owner=? AND id=? AND status='sending'")
+          .run(owner, event.id);
+        return { status: 'no-context', kind: event.kind, artifactVerified: event.kind === 'completion' };
       }
       const messageId = acknowledgement?.messageId;
       const accepted = (typeof messageId === 'string' && messageId.length > 0) || Number.isSafeInteger(messageId);

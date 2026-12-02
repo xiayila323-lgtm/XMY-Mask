@@ -1,3 +1,27 @@
+import { sharedWechatManagesAccount } from './shared-identities.mjs';
+
+export function sharedWechatEnabled(config) {
+  return typeof config?.plugins?.entries?.['xmy-mask-native']?.config?.identityFile === 'string';
+}
+
+export function verifiedSharedWechatIngress({ config, routing, accountId, full, resolveIdentity }) {
+  if (!sharedWechatManagesAccount(config, accountId) || typeof full?.from_user_id !== 'string' || !full.from_user_id ||
+      typeof full.context_token !== 'string' || !full.context_token) return undefined;
+  const fromUserId = full.from_user_id;
+  try {
+    const route = routing.resolveAgentRoute({
+      cfg: config, channel: 'openclaw-weixin', accountId, peer: { kind: 'direct', id: fromUserId },
+    });
+    if (route?.agentId !== 'mask' || typeof route.sessionKey !== 'string' || !route.sessionKey) return undefined;
+    const identity = resolveIdentity(config, { accountId, fromUserId, sessionKey: route.sessionKey });
+    if (identity?.accountId !== accountId || identity.fromUserId !== fromUserId ||
+        identity.sessionKey !== route.sessionKey) return undefined;
+    return { identity, route };
+  } catch {
+    return undefined;
+  }
+}
+
 export function maskDirect(config, accountId, peerId) {
   const agents = Object.keys(config?.agents?.entries ?? {});
   const binding = config?.plugins?.entries?.['xmy-mask-native']?.config?.binding;

@@ -1,6 +1,10 @@
-import { appendFileSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute, join } from 'node:path';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
+import { appendFileSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
+import { sharedWechatEnabled } from './experience.mjs';
+import { sharedWechatManagesAccount } from './shared-identities.mjs';
 
 const sensitiveAssignment = /(\b(?:access[_-]?token|bot[_-]?token|context[_-]?token|gateway[_-]?token|api[_-]?key|client[_-]?secret|password|secret|authorization)\b["']?\s*[:=]\s*)(?:["'][^"'\r\n]*["']|Bearer\s+\S+|[^\s,;}]+)/giu;
 const secrets = /\bBearer[ \t]+[A-Za-z0-9._~+/=-]+|\b(?:gh[pousr]_|github_pat_|sk-(?:proj-)?)[A-Za-z0-9_-]{16,}/gu;
@@ -10,6 +14,10 @@ const command = /(?:^|[\r\n>])\s*(?:PS\s+[^\r\n]+>|[$#]\s+|(?:sudo\s+)?(?:opencl
 const diagnosticFile = /(?:\.(?:log|jsonl|env|key|pem|pfx|sqlite(?:3)?|db|dump|stacktrace)$|(?:^|[._-])(?:auth|credentials|secrets?|tokens?|openclaw)(?:[._-]|$))/iu;
 const transient = new Set(['EBUSY', 'EAGAIN', 'EMFILE', 'ENFILE', 'SQLITE_BUSY', 'SQLITE_LOCKED']);
 const protectedNotice = '这段结果还需整理。可以先在聊天里看能直接使用的内容。';
+const accountPattern = /^[a-zA-Z0-9][a-zA-Z0-9_.@-]{0,159}$/u;
+const replyIdentity = new AsyncLocalStorage();
+const attachmentIdentity = new AsyncLocalStorage();
+const reminderOrigin = new AsyncLocalStorage();
 
 export function redactDiagnostic(value, protectedValues = []) {
   let text = String(value);
@@ -123,38 +131,191 @@ export function guardWechatItems(items, report, protectedValues = []) {
   throw new Error('Mask output contained only internal provider items');
 }
 
-export function guardWechatRequest(params, env = process.env) {
+function readGuardedRuntime(env) {
   const directory = env.OPENCLAW_STATE_DIR;
-  const configFile = env.OPENCLAW_CONFIG_PATH;
-  if (![directory, configFile].every(value => typeof value === 'string' && isAbsolute(value))) {
-    throw new Error('Mask requires an isolated outbound state');
-  }
+  if (typeof directory !== 'string' || !isAbsolute(directory)) throw new Error('Mask requires a verified outbound state');
   const state = realpathSync(directory);
-  if (dirname(realpathSync(configFile)) !== state) throw new Error('Untrusted Mask configuration');
+  const activeConfig = env.getActiveOpenClawConfig?.();
+  if (activeConfig) return { state, config: activeConfig };
+  const configFile = env.OPENCLAW_CONFIG_PATH;
+  if (typeof configFile !== 'string' || !isAbsolute(configFile) || dirname(realpathSync(configFile)) !== state) {
+    throw new Error('Untrusted Mask configuration');
+  }
   const config = JSON.parse(readFileSync(configFile, 'utf8'));
-  const agentIds = Object.keys(config.agents?.entries ?? {});
-  const binding = config.plugins?.entries?.['xmy-mask-native']?.config?.binding;
-  const accountPattern = /^[a-zA-Z0-9][a-zA-Z0-9_.@-]{0,159}$/u;
-  const msg = params.body?.msg;
-  if (agentIds.length !== 1 || agentIds[0] !== 'mask' ||
-    typeof binding?.accountId !== 'string' || !accountPattern.test(binding.accountId) ||
-    typeof binding.peerId !== 'string' || !binding.peerId || msg?.to_user_id !== binding.peerId) {
-    throw new Error('Mask refused an unverified WeChat receiver');
+  return { state, config };
+}
+
+function readNativeAuthorization(state, { accountId, to, token }, singleAccount) {
+  if (typeof accountId !== 'string' || !accountPattern.test(accountId) || typeof token !== 'string' || !token) {
+    throw new Error('Mask refused an unverified WeChat authorization');
   }
   const folder = join(state, 'openclaw-weixin');
   const listed = JSON.parse(readFileSync(join(folder, 'accounts.json'), 'utf8'));
-  const native = JSON.parse(readFileSync(join(folder, 'accounts', binding.accountId + '.json'), 'utf8'));
-  if (!Array.isArray(listed) || listed.length !== 1 || listed[0] !== binding.accountId ||
-    native.userId !== binding.peerId || typeof native.token !== 'string' || !native.token || params.token !== native.token) {
+  if (!Array.isArray(listed) || (singleAccount && listed.length !== 1) ||
+      listed.filter(value => value === accountId).length !== 1) {
     throw new Error('Mask refused an unverified WeChat authorization');
   }
-  if (typeof msg.context_token !== 'string' || !msg.context_token) {
+  const native = JSON.parse(readFileSync(join(folder, 'accounts', accountId + '.json'), 'utf8'));
+  if (native.userId !== to || native.token !== token) throw new Error('Mask refused an unverified WeChat authorization');
+}
+
+function matchingIdentity(left, right) {
+  return left?.principalId === right.principalId && left.bindingVersion === right.bindingVersion &&
+    left.accountId === right.accountId && left.fromUserId === right.fromUserId && left.sessionKey === right.sessionKey;
+}
+
+function principalWorkspace(state, owner) {
+  return join(state, 'xmy-native-workspaces', owner);
+}
+
+export function wechatReplyMediaDirectory(env) {
+  const identity = replyIdentity.getStore();
+  if (!identity) throw new Error('Mask requires a verified WeChat attachment origin');
+  const state = realpathSync(env.OPENCLAW_STATE_DIR);
+  const owner = createHash('sha256').update(identity.principalId, 'utf8').digest('hex');
+  const workspace = principalWorkspace(state, owner);
+  if (relative(workspace, realpathSync(workspace))) throw new Error('Invalid personal Mask workspace directory');
+  const directory = join(workspace, 'media-outbound');
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  if (relative(directory, realpathSync(directory))) throw new Error('Invalid personal Mask workspace directory');
+  return directory;
+}
+
+function authorizeShared(runtime, { accountId, to, token, contextToken }, resolveIdentity, getContextToken) {
+  const { state, config } = runtime;
+  readNativeAuthorization(state, { accountId, to, token }, false);
+  const identity = resolveIdentity?.(config, { accountId, fromUserId: to });
+  if (!identity || typeof identity.principalId !== 'string' || !identity.principalId ||
+      identity.accountId !== accountId || identity.fromUserId !== to) {
+    throw new Error('Mask refused an unverified WeChat receiver');
+  }
+  const origin = replyIdentity.getStore();
+  if (origin && !matchingIdentity(origin, identity)) throw new Error('Mask refused a different WeChat reply receiver');
+  const current = getContextToken?.(accountId, to);
+  if (typeof contextToken !== 'string' || !contextToken || contextToken !== current) {
     throw new Error('Mask could not confirm the current WeChat context');
   }
-  const protectedValues = [native.token, msg.context_token, config.gateway?.auth?.token, env.XMY_MASK_COMPANY_SERVICE_KEY]
+  return identity;
+}
+
+function requireSharedOrigin(identity, msg) {
+  if (replyIdentity.getStore()) return;
+  const reminder = reminderOrigin.getStore();
+  const items = msg.item_list;
+  const text = Array.isArray(items) && items.length === 1 && items[0]?.type === 1 ? items[0].text_item?.text : undefined;
+  if (!reminder || reminder.used || !matchingIdentity(reminder.identity, identity) ||
+      reminder.contextToken !== msg.context_token || typeof text !== 'string' || !text) {
+    throw new Error('Mask requires a verified WeChat send origin');
+  }
+  reminder.used = true;
+}
+
+export function runWithWechatReply(identity, processReply) {
+  return replyIdentity.run(identity, processReply);
+}
+
+export function managedWechatOutbound(config, accountId) {
+  const managed = sharedWechatManagesAccount(config, accountId);
+  if (!managed && (replyIdentity.getStore() || reminderOrigin.getStore())) {
+    throw new Error('Mask cannot send a managed WeChat turn through a different account route');
+  }
+  return managed;
+}
+
+export function runWithVerifiedWechatReminder(params, send, env = process.env, resolveIdentity, getContextToken, consumePermit) {
+  const runtime = readGuardedRuntime(env);
+  if (!managedWechatOutbound(runtime.config, params.accountId) || replyIdentity.getStore()) return send();
+  const identity = authorizeShared(runtime, params, resolveIdentity, getContextToken);
+  if (typeof params.message !== 'string' || !params.message ||
+      consumePermit?.(runtime.state, { binding: identity, contextToken: params.contextToken, message: params.message }) !== true) {
+    throw new Error('Mask requires a verified WeChat send origin');
+  }
+  return reminderOrigin.run({ identity, contextToken: params.contextToken, used: false }, send);
+}
+
+function ownedAttachment(state, identity, filePath) {
+  const owner = createHash('sha256').update(identity.principalId, 'utf8').digest('hex');
+  const reject = () => new Error('Mask refused an unverified WeChat attachment');
+  if (typeof filePath !== 'string' || !isAbsolute(filePath) || diagnosticFile.test(basename(filePath))) throw reject();
+  const roots = [
+    join(state, 'xmy-principals', owner, 'files'),
+    principalWorkspace(state, owner),
+  ];
+  const root = roots.find(candidate => {
+    const suffix = relative(candidate, filePath);
+    return suffix && !isAbsolute(suffix) && suffix !== '..' && !suffix.startsWith('..' + sep);
+  });
+  if (!root) throw reject();
+  const suffix = relative(root, filePath);
+  const segments = suffix.split(sep);
+  if (segments.some(segment => segment.includes(':') || /[. ]$/u.test(segment))) throw reject();
+  try {
+    const canonical = realpathSync(filePath);
+    if (relative(join(root, suffix), canonical) !== '') throw reject();
+    let traversed = state;
+    const directories = [...relative(state, root).split(sep), ...segments.slice(0, -1)];
+    for (const part of directories) {
+      traversed = join(traversed, part);
+      if (!lstatSync(traversed).isDirectory()) throw reject();
+    }
+    const entry = lstatSync(join(traversed, segments.at(-1)));
+    if (!entry.isFile() || entry.nlink !== 1) throw reject();
+    return canonical;
+  } catch {
+    throw reject();
+  }
+}
+
+export function runWithWechatAttachment(params, sendAttachment, env = process.env, resolveIdentity, getContextToken) {
+  const runtime = readGuardedRuntime(env);
+  if (!managedWechatOutbound(runtime.config, params.opts?.accountId)) return sendAttachment(params.filePath);
+  const identity = authorizeShared(runtime, {
+    accountId: params.opts?.accountId, to: params.to, token: params.opts?.token, contextToken: params.opts?.contextToken,
+  }, resolveIdentity, getContextToken);
+  if (!replyIdentity.getStore()) throw new Error('Mask requires a verified WeChat attachment origin');
+  const canonical = ownedAttachment(runtime.state, identity, params.filePath);
+  return attachmentIdentity.run(identity, () => sendAttachment(canonical));
+}
+
+export function prepareWechatSend(params, env = process.env, resolveIdentity, getContextToken) {
+  const runtime = readGuardedRuntime(env);
+  const { state, config } = runtime;
+  const managed = managedWechatOutbound(config, params.accountId);
+  if (sharedWechatEnabled(config) && !managed) return { body: params.body, guarded: false };
+  const msg = params.body?.msg;
+  const agentIds = Object.keys(config.agents?.entries ?? {});
+  if (!agentIds.includes('mask') || typeof msg?.to_user_id !== 'string' || !msg.to_user_id) {
+    throw new Error('Mask refused an unverified WeChat receiver');
+  }
+  const contextToken = msg.context_token;
+  if (managed) {
+    const identity = authorizeShared(runtime, {
+      accountId: params.accountId, to: msg.to_user_id, token: params.token, contextToken,
+    }, resolveIdentity, getContextToken);
+    requireSharedOrigin(identity, msg);
+    if (msg.item_list?.some?.(item => [2, 3, 4, 5].includes(item?.type)) &&
+        !matchingIdentity(attachmentIdentity.getStore(), identity)) {
+      throw new Error('Mask refused an unverified WeChat attachment');
+    }
+  } else {
+    const binding = config.plugins?.entries?.['xmy-mask-native']?.config?.binding;
+    if (agentIds.length !== 1 || !binding?.peerId || msg.to_user_id !== binding.peerId) {
+      throw new Error('Mask refused an unverified WeChat receiver');
+    }
+    readNativeAuthorization(state, { accountId: binding.accountId, to: binding.peerId, token: params.token }, true);
+  }
+  if (typeof contextToken !== 'string' || !contextToken) {
+    throw new Error('Mask could not confirm the current WeChat context');
+  }
+  const protectedValues = [params.token, contextToken, config.gateway?.auth?.token, env.XMY_MASK_COMPANY_SERVICE_KEY]
     .filter(value => typeof value === 'string' && value.length >= 12);
   const report = privateReporter(join(state, 'private-output'), protectedValues);
-  return { ...params.body, msg: { ...msg, item_list: guardWechatItems(msg.item_list, report, protectedValues) } };
+  const body = { ...params.body, msg: { ...msg, item_list: guardWechatItems(msg.item_list, report, protectedValues) } };
+  return { body, guarded: true };
+}
+
+export function guardWechatRequest(params, env = process.env, resolveIdentity, getContextToken) {
+  return prepareWechatSend(params, env, resolveIdentity, getContextToken).body;
 }
 
 export async function retryBeforeDelivery(work, { pause = wait, report } = {}) {

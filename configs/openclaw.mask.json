@@ -11,38 +11,13 @@
       "mask": {
         "name": "享梦游马斯克",
         "workspace": "__WORKSPACE__",
-        "identity": {"name": "享梦游马斯克"},
-        "skills": ["xmy-office", "xmy-professional"]
+        "identity": {"name": "享梦游马斯克"}
       }
     }
   },
   "session": {"dmScope": "per-account-channel-peer"},
-  "tools": {
-    "profile": "coding",
-    "alsoAllow": ["web_search", "web_fetch", "xmy_mask_capabilities", "xmy_mask_dispatch"],
-    "deny": ["exec", "process", "gateway", "plugins", "openclaw", "nodes", "sessions_send", "sessions_spawn", "browser"],
-    "fs": {"workspaceOnly": true},
-    "sessions": {"visibility": "self"},
-    "agentToAgent": {"enabled": false},
-    "gatewayPolicy": {
-      "allow": [
-        "read", "write", "edit", "pdf", "web_search", "web_fetch", "memory_get", "memory_search",
-        "automations", "xmy_mask_capabilities", "xmy_mask_dispatch"
-      ],
-      "actions": {"automations": ["status", "list", "get", "add", "update", "remove", "run", "runs"]},
-      "automations": {"scope": "caller", "allowCommandJobs": false}
-    }
-  },
-  "commands": {
-    "native": false,
-    "nativeSkills": false,
-    "text": false,
-    "config": false,
-    "plugins": false,
-    "allowFrom": {"openclaw-weixin": []}
-  },
+  "tools": {"alsoAllow": ["xmy_mask_capabilities", "xmy_mask_dispatch"]},
   "plugins": {
-    "allow": ["openclaw-weixin", "xmy-mask-native"],
     "load": {"paths": []},
     "entries": {
       "openclaw-weixin": {"enabled": true},

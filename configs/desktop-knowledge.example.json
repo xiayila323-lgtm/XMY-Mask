@@ -3,42 +3,12 @@
     "entries": {
       "mask": {
         "tools": {
-          "allow": [
-            "read",
-            "write",
-            "edit",
-            "pdf",
-            "web_fetch",
-            "web_search",
-            "skills_read",
-            "skills_search",
-            "xmy_mask_capabilities",
-            "xmy_mask_dispatch",
-            "xmy_opc_read_docs",
+          "alsoAllow": [
             "knowledge_status",
             "knowledge_lookup",
             "knowledge_record",
             "knowledge_remember"
-          ],
-          "fs": {
-            "workspaceOnly": true
-          },
-          "elevated": {
-            "enabled": false
-          },
-          "toolsBySender": {
-            "channel:webchat:__DESKTOP_PROFILE_ID__": {
-              "deny": []
-            },
-            "*": {
-              "deny": [
-                "knowledge_status",
-                "knowledge_lookup",
-                "knowledge_record",
-                "knowledge_remember"
-              ]
-            }
-          }
+          ]
         }
       }
     }
