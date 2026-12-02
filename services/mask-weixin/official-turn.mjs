@@ -119,13 +119,16 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
       if (!Array.isArray(media)) return cancel;
       const directReply = nativeReplyId.test(event.metadata?.runId ?? '') && event.metadata?.channel === channel;
       const preparedByCore = ctx.sessionKey === identity.sessionKey && ctx.conversationId === event.to;
-      const permitId = content => createHash('sha256')
-        .update(JSON.stringify([identity.sessionKey, content ?? '', media])).digest('hex');
+      const permitId = (content, files = media) => createHash('sha256')
+        .update(JSON.stringify([identity.sessionKey, content ?? '', files])).digest('hex');
       if (!directReply && !preparedByCore) {
         const key = permitId(event.content);
-        const approvedUntil = approvedReplies.get(key);
-        approvedReplies.delete(key);
-        if (!(approvedUntil > Date.now())) return reminders.sending(event, ctx);
+        const permit = approvedReplies.get(key);
+        if (!permit || permit.expiresAt <= Date.now()) {
+          approvedReplies.delete(key);
+          return reminders.sending(event, ctx);
+        }
+        if (--permit.count === 0) approvedReplies.delete(key);
       }
       if (media.length) {
         const workspace = nativeSessionWorkspace(config, stateDirectory, identity.sessionKey);
@@ -142,11 +145,21 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
       // Queued replies use the core delivery hook before Tencent calls this again
       // without a session key. Carry only the exact, rendered reply to its paired peer.
       if (preparedByCore && !directReply) {
-        // Tencent's sendMedia keeps its caption; sendText filters Markdown.
+        // OpenClaw sends one media item at a time and captions the first.
+        // Tencent keeps that caption, but sendText filters Markdown.
         const body = safe.content ?? '';
-        const rendered = media.length ? body : await renderWechatText(body);
-        if (approvedReplies.size >= 512) approvedReplies.delete(approvedReplies.keys().next().value);
-        approvedReplies.set(permitId(rendered), Date.now() + 30_000);
+        const parts = media.length
+          ? media.map((path, index) => permitId(index === 0 ? body : '', [path]))
+          : [permitId(await renderWechatText(body), [])];
+        const now = Date.now();
+        for (const key of parts) {
+          const existing = approvedReplies.get(key);
+          if (!existing && approvedReplies.size >= 512) approvedReplies.delete(approvedReplies.keys().next().value);
+          approvedReplies.set(key, {
+            expiresAt: now + 120_000,
+            count: (existing?.expiresAt > now ? existing.count : 0) + 1,
+          });
+        }
       }
       return safe.replaced ? { content: safe.content } : undefined;
     } catch (error) {

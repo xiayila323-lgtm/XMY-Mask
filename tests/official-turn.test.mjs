@@ -149,6 +149,23 @@ test('queued media uses the original caption through Tencent sendMedia', async (
   assert.deepEqual(await f.hooks.sending(event, final), { cancel: true });
 });
 
+test('a queued attachment list permits each Tencent media unit with its own caption', async () => {
+  const f = fixture();
+  await f.incoming('one');
+  const workspace = f.saved.get(key('one', 'peer-one')).spawnedCwd;
+  const paths = [join(workspace, 'first.txt'), join(workspace, 'second.txt')];
+  for (const path of paths) writeFileSync(path, 'owned by one');
+  const final = { channelId: channel, accountId: 'one' };
+  const preflight = { ...final, conversationId: 'peer-one', sessionKey: key('one', 'peer-one') };
+  const event = (content, mediaUrls) => ({ to: 'peer-one', content, metadata: { channel, accountId: 'one', mediaUrls } });
+  assert.equal(await f.hooks.sending(event('**文件**', [paths[0], paths[1], paths[1]]), preflight), undefined);
+  assert.deepEqual(await f.hooks.sending(event('**文件**', [paths[1]]), final), { cancel: true });
+  assert.equal(await f.hooks.sending(event('**文件**', [paths[0]]), final), undefined);
+  assert.equal(await f.hooks.sending(event('', [paths[1]]), final), undefined);
+  assert.equal(await f.hooks.sending(event('', [paths[1]]), final), undefined);
+  assert.deepEqual(await f.hooks.sending(event('', [paths[1]]), final), { cancel: true });
+});
+
 test('owned native reply paths reach Tencent without a file URI', async () => {
   const f = fixture();
   await f.incoming('one');
