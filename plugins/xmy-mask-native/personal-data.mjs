@@ -21,6 +21,13 @@ function validIdentity(identity) {
       typeof value === 'string' && value.length > 0 && !/[\s\u0000-\u001f\u007f]/u.test(value));
 }
 
+function validMemoryOwner(identity) {
+  return identity?.channelId === channel &&
+    [identity.accountId, identity.fromUserId, identity.sessionKey].every(value =>
+      typeof value === 'string' && value.length > 0 && !/[\s\u0000-\u001f\u007f]/u.test(value)) &&
+    (identity.principalId === undefined || validIdentity(identity));
+}
+
 export function principalFilesDirectory(stateDirectory, principalId) {
   return join(stateDirectory, storage, digest(principalId), 'files');
 }
@@ -243,7 +250,7 @@ function memoryOperation(state, principalId, assertCurrent, args) {
 }
 
 function trustedContext(identity, context) {
-  return validIdentity(identity) && context?.agentId === 'mask' && context.messageChannel === channel &&
+  return validMemoryOwner(identity) && context?.agentId === 'mask' && context.messageChannel === channel &&
     context.agentAccountId === identity.accountId && context.requesterSenderId === identity.fromUserId &&
     context.sessionKey === identity.sessionKey && typeof context.assertInvocationCurrent === 'function';
 }
@@ -308,13 +315,14 @@ export function createPersonalTools(stateDirectory, identity, context) {
       },
     };
   }
-  return [
-    tool('xmy_mask_memory', '我的个人记忆',
-      '列出、读取、保存或删除当前主理人的个人记忆。只在用户明确要求时保存或删除。get/delete 需要 key，save 需要 key 和 text。',
-      memoryActions, { key: { type: 'string' }, text: { type: 'string' } },
-      args => memoryOperation(stateDirectory, identity.principalId, () => context.assertInvocationCurrent(), args)),
-    tool('xmy_mask_files', '我的微信附件',
-      '查看当前主理人上传的附件。先用 list 取得文件 ID，再用 read 读取文本，或用 send 将原文件发回当前微信会话。',
-      fileActions, { id: { type: 'string' } }, args => fileOperation(stateDirectory, identity, context, args)),
-  ];
+  const owner = identity.principalId ?? identity.sessionKey;
+  const memory = tool('xmy_mask_memory', '我的个人记忆',
+    '列出、读取、保存或删除当前微信使用者的个人记忆。只在用户明确要求时保存或删除。get/delete 需要 key，save 需要 key 和 text。',
+    memoryActions, { key: { type: 'string' }, text: { type: 'string' } },
+    args => memoryOperation(stateDirectory, owner, () => context.assertInvocationCurrent(), args));
+  if (!identity.principalId) return [memory];
+  const files = tool('xmy_mask_files', '我的微信附件',
+    '查看当前主理人上传的附件。先用 list 取得文件 ID，再用 read 读取文本，或用 send 将原文件发回当前微信会话。',
+    fileActions, { id: { type: 'string' } }, args => fileOperation(stateDirectory, identity, context, args));
+  return [memory, files];
 }

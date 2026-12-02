@@ -103,7 +103,7 @@ function permitDigest(binding, contextToken, message) {
   return hash([...scope, message]);
 }
 
-export function consumeSharedReminderPermit(stateDirectory, { binding, contextToken, message }) {
+function checkSharedReminderPermit(stateDirectory, { binding, contextToken, message }, consume) {
   let db;
   try {
     const proof = permitDigest(binding, contextToken, message);
@@ -113,15 +113,25 @@ export function consumeSharedReminderPermit(stateDirectory, { binding, contextTo
     if (!lstatSync(filename).isFile()) return false;
     db = new DatabaseSync(filename);
     db.exec('PRAGMA busy_timeout=3000');
-    return db.prepare(`
-      DELETE FROM reminder_permits AS permit WHERE proof=? AND expires>?
+    const match = `
+      FROM reminder_permits AS permit WHERE proof=? AND expires>?
       AND EXISTS (SELECT 1 FROM notifications WHERE owner=permit.owner AND id=permit.notification AND status='sending')
-    `).run(proof, Date.now()).changes === 1;
+    `;
+    return consume ? db.prepare('DELETE ' + match).run(proof, Date.now()).changes === 1 :
+      Boolean(db.prepare('SELECT 1 ' + match).get(proof, Date.now()));
   } catch {
     return false;
   } finally {
     db?.close();
   }
+}
+
+export function hasSharedReminderPermit(stateDirectory, delivery) {
+  return checkSharedReminderPermit(stateDirectory, delivery, false);
+}
+
+export function consumeSharedReminderPermit(stateDirectory, delivery) {
+  return checkSharedReminderPermit(stateDirectory, delivery, true);
 }
 
 export function openSharedProactive(stateDirectory, settings, binding) {

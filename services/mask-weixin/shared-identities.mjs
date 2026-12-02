@@ -7,6 +7,12 @@ const channel = 'openclaw-weixin';
 const isIdentifier = value => typeof value === 'string' && value.length > 0 && !/[\s\u0000-\u001f\u007f]/u.test(value);
 const isAccountId = value => typeof value === 'string' && /^[a-z0-9][a-z0-9._-]{0,159}$/u.test(value);
 
+export function sameWechatBinding(first, second) {
+  return Boolean(first && second && first.accountId === second.accountId &&
+    first.fromUserId === second.fromUserId && first.sessionKey === second.sessionKey &&
+    first.principalId === second.principalId && first.bindingVersion === second.bindingVersion);
+}
+
 function sharedAccountScope(config) {
   const settings = config?.plugins?.entries?.['xmy-mask-native']?.config;
   if (typeof settings?.identityFile !== 'string') return undefined;

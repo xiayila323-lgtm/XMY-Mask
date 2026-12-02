@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -24,24 +24,38 @@ test('managed turns get separate workspaces and preserve native capabilities', t
   };
   const cfg = {
     memory: { search: { rememberAcrossConversations: true } },
-    agents: { defaults: {}, entries: { mask: legacyMask, main: { workspace: 'MainPrivate' } } },
+    skills: { load: { extraDirs: [join(state, 'extra')], watch: true } },
+    agents: { defaults: { workspace: 'SharedWorkspace', skipBootstrap: false }, entries: { mask: legacyMask, main: { workspace: 'MainPrivate' } } },
     tools: { byProvider: { 'openclaw-weixin': { allow: ['exec'] } }, elevated: { enabled: true } },
-    plugins: { entries: { 'xmy-mask-native': { config: { managedAccountIds: ['bot-a', 'bot-b'], publicWorkspace: workspace, publicSkills: ['xmy-office'] } } } },
+    plugins: { entries: { 'xmy-mask-native': { config: { managedAccountIds: ['bot-a', 'bot-b'], publicWorkspace: workspace } } } },
   };
   const identity = { accountId: 'bot-a', principalId: 'principal-a' };
   const result = projectManagedMaskTurn(cfg, identity, state);
   const personalWorkspace = result.agents.entries.mask.workspace;
   assert.notEqual(personalWorkspace, workspace);
-  assert.equal(readFileSync(join(personalWorkspace, 'skills', 'xmy-office', 'SKILL.md'), 'utf8'), 'Office instructions');
-  assert.equal(readFileSync(join(personalWorkspace, 'skills', 'another-shared-skill', 'references', 'sample.txt'), 'utf8'), 'Shared resource');
+  const sharedDirectory = join(workspace, 'skills');
+  assert.deepEqual(result.skills.load, { watch: true, extraDirs: [join(state, 'extra'), sharedDirectory] });
+  assert.deepEqual(cfg.skills.load.extraDirs, [join(state, 'extra')]);
+  assert.equal(existsSync(join(personalWorkspace, 'skills')), false);
+  assert.equal(readFileSync(join(personalWorkspace, 'AGENTS.md'), 'utf8'), 'Public Mask role');
   const other = projectManagedMaskTurn(cfg, { accountId: 'bot-b', principalId: 'principal-b' }, state);
   assert.notEqual(other.agents.entries.mask.workspace, personalWorkspace);
+  assert.equal(existsSync(join(other.agents.entries.mask.workspace, 'skills')), false);
+  assert.deepEqual(other.skills.load.extraDirs, result.skills.load.extraDirs);
+  writeFileSync(join(sharedSkill, 'references', 'sample.txt'), 'Updated');
+  for (const turn of [result, other]) {
+    const resource = join(turn.skills.load.extraDirs.at(-1), 'another-shared-skill', 'references', 'sample.txt');
+    assert.equal(readFileSync(resource, 'utf8'), 'Updated');
+  }
+  assert.deepEqual(projectManagedMaskTurn(result, identity, state).skills.load.extraDirs, result.skills.load.extraDirs);
   assert.equal(result.agents.entries.mask.skipBootstrap, true);
   assert.equal(Object.hasOwn(result.agents.entries.mask, 'skills'), false);
   assert.equal(result.agents.entries.mask.tools, legacyMask.tools);
   assert.equal(result.tools, cfg.tools);
   assert.equal(result.commands, cfg.commands);
-  assert.equal(result.memory.search.rememberAcrossConversations, false);
+  assert.equal(result.memory, cfg.memory);
+  assert.equal(result.agents.defaults, cfg.agents.defaults);
+  assert.equal(result.agents.entries.mask.memory.search.rememberAcrossConversations, false);
   assert.equal(result.agents.entries.main, cfg.agents.entries.main);
   assert.equal(cfg.agents.entries.mask.workspace, 'PrivateMaskContext');
   assert.equal(projectManagedMaskTurn({ ...cfg, plugins: {} }, {}, state).agents.entries.mask, legacyMask);

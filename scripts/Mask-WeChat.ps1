@@ -13,30 +13,43 @@ $state = Join-Path $env:LOCALAPPDATA "XMY-Mask\$scope\$Pilot"
 $workspace = Join-Path $state 'workspace'
 $configPath = Join-Path $state 'openclaw.json'
 $port = if ($Experience) { @{a=19821;b=19841}[$Pilot] } else { @{a=19621;b=19741}[$Pilot] }
-$release = (Get-Content -LiteralPath (Join-Path $project 'package.json') -Raw | ConvertFrom-Json).version
-$isolatedWeixin = Join-Path $state "vendor-$release"
 $nodePath = (Get-Command $Node -CommandType Application | Select-Object -First 1).Source
 $OpenClawEntry = (Resolve-Path -LiteralPath $OpenClawEntry).Path
 $WeixinPackage = (Resolve-Path -LiteralPath $WeixinPackage).Path
+$weixinManifest = Get-Content -LiteralPath (Join-Path $WeixinPackage 'package.json') -Raw | ConvertFrom-Json
+if ($weixinManifest.name -ne '@tencent-weixin/openclaw-weixin' -or $weixinManifest.version -ne '2.4.10' -or
+    (Test-Path -LiteralPath (Join-Path $WeixinPackage 'mask-output.mjs'))) {
+    throw 'Select the installed official @tencent-weixin/openclaw-weixin package at version 2.4.10.'
+}
 function Save-Config($Config, [bool]$Replace = $false) {
     $temp = $configPath + "." + [guid]::NewGuid().ToString('N') + ".tmp"
     [IO.File]::WriteAllText($temp, ($Config | ConvertTo-Json -Depth 30), [Text.UTF8Encoding]::new($false))
     if ($Replace) {
-        $backup = $configPath + '.before-enroll-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
+        $backup = $configPath + '.before-edit-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
         [IO.File]::Replace($temp,$configPath,$backup)
     } else {
         [IO.File]::Move($temp,$configPath)
     }
 }
-function Assert-ExperienceAdapter($Config) {
-    if ($Experience -and ($isolatedWeixin -notin $Config.plugins.load.paths -or
-        !(Test-Path -LiteralPath (Join-Path $isolatedWeixin 'mask-output.mjs') -PathType Leaf))) {
-        throw 'Use a newly prepared experience profile for this adapter version.'
+function Use-OfficialWeixin($Config) {
+    $paths = @($Config.plugins.load.paths)
+    $old = @($paths | Where-Object {
+        if (!$_) { return $false }
+        $manifest = Join-Path $_ 'openclaw.plugin.json'
+        if (!(Test-Path -LiteralPath $manifest -PathType Leaf)) { return $false }
+        (Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json).id -eq 'openclaw-weixin'
+    })
+    if ($old.Count -ne 1) { throw 'Expected one WeChat plugin path in the existing profile.' }
+    if ($old[0] -ne $WeixinPackage) {
+        $Config.plugins.load.paths = @($paths | ForEach-Object {
+            if ($_ -eq $old[0]) { $WeixinPackage } else { $_ }
+        })
+        Save-Config $Config $true
     }
 }
 if ($Action -eq 'prepare') {
     if (Test-Path -LiteralPath $configPath) {
-        Assert-ExperienceAdapter (Get-Content -Raw -LiteralPath $configPath | ConvertFrom-Json -AsHashtable)
+        Use-OfficialWeixin (Get-Content -Raw -LiteralPath $configPath | ConvertFrom-Json -AsHashtable)
     } else {
         $config = Get-Content -Raw -LiteralPath (Join-Path $project 'configs\openclaw.mask.json') | ConvertFrom-Json -AsHashtable
         $config.gateway.port = $port
@@ -45,17 +58,8 @@ if ($Action -eq 'prepare') {
         $config.agents.entries.mask.workspace = $workspace
         $config.plugins.load.paths = @($WeixinPackage, (Join-Path $project 'plugins\xmy-mask-native'))
         if ($Experience) {
-            if (!(Test-Path -LiteralPath $isolatedWeixin)) {
-                & $nodePath (Join-Path $project 'scripts\prepare-mask-weixin.mjs') $WeixinPackage $isolatedWeixin $OpenClawEntry
-                if ($LASTEXITCODE -ne 0) { throw 'The isolated Tencent adapter could not be prepared.' }
-            }
-            $config.plugins.load.paths[0] = $isolatedWeixin
             $config.plugins.entries.'xmy-mask-native'.config.proactive = @{directory=(Join-Path $state 'proactive');workspace=$workspace}
             $config.plugins.entries.'xmy-mask-native'.config.outputGuard = @{directory=(Join-Path $state 'private-output')}
-            $config.agents.defaults.blockStreamingDefault = 'on'
-            $config.agents.defaults.blockStreamingBreak = 'text_end'
-            $config.agents.defaults.blockStreamingChunk = @{minChars=42;maxChars=260;breakPreference='sentence'}
-            $config.agents.defaults.blockStreamingCoalesce = @{minChars=42;maxChars=260;idleMs=180}
             $config.agents.defaults.typingMode = 'instant'
             $config.agents.entries.mask.humanDelay = @{mode='off'}
             $config.agents.entries.mask.reasoningDefault = 'off'
@@ -72,14 +76,15 @@ if ($Action -eq 'prepare') {
             Copy-Item -LiteralPath (Join-Path $project "agent\skills\$skill\SKILL.md") -Destination $destination
         }
         Save-Config $config
-        Assert-ExperienceAdapter $config
     }
     [pscustomobject]@{Pilot=$Pilot;Workspace=$workspace;GatewayPort=$port;Config=$configPath}
     return
 }
 if (!(Test-Path -LiteralPath $configPath)) { throw 'Prepare the isolated Mask pilot first.' }
 $config = Get-Content -Raw -LiteralPath $configPath | ConvertFrom-Json -AsHashtable
-Assert-ExperienceAdapter $config
+if ($WeixinPackage -notin $config.plugins.load.paths) {
+    throw 'Run prepare with the official package to switch the existing profile path and keep its authorization.'
+}
 if ($Action -eq 'enroll') {
     $indexPath = Join-Path $state 'openclaw-weixin\accounts.json'
     if (!(Test-Path -LiteralPath $indexPath)) { throw 'Scan a new WeChat test account in this pilot first.' }

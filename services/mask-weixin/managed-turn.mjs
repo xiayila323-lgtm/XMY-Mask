@@ -31,23 +31,29 @@ function ensureDirectory(directory) {
   return directory;
 }
 
-function seedFolder(source, destination) {
-  for (const entry of readdirSync(source, { withFileTypes: true })) {
-    const from = join(source, entry.name);
-    const to = join(destination, entry.name);
-    if (entry.isDirectory()) {
-      seedFolder(from, ensureDirectory(to));
-      continue;
-    }
-    if (!entry.isFile() || lstatSync(from).nlink !== 1) {
-      throw new Error('Linked or unsupported files cannot be copied from the public Mask workspace');
-    }
+function seedPublicRoleFiles(source, workspace) {
+  for (const name of publicFiles) {
     try {
-      copyFileSync(from, to, constants.COPYFILE_EXCL);
+      copyFileSync(join(source, name), join(workspace, name), constants.COPYFILE_EXCL);
     } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
+      if (error.code !== 'ENOENT' && error.code !== 'EEXIST') throw error;
     }
   }
+}
+
+// The host owns the session record. A directory key is never a business identity.
+export function nativeSessionWorkspace(config, stateDirectory, sessionKey, initialize = false) {
+  const root = join(realpathSync(stateDirectory), 'xmy-native-workspaces');
+  const workspace = join(root, createHash('sha256').update(sessionKey, 'utf8').digest('hex'));
+  if (initialize) {
+    const shared = verifyPublicWorkspace(stateDirectory, config.plugins.entries['xmy-mask-native'].config.publicWorkspace);
+    ensureDirectory(root);
+    ensureDirectory(workspace);
+    seedPublicRoleFiles(shared, workspace);
+  } else if (!lstatSync(workspace).isDirectory() || relative(workspace, realpathSync(workspace))) {
+    throw new Error('Invalid WeChat session workspace');
+  }
+  return workspace;
 }
 
 export function projectManagedMaskTurn(config, identity, stateDirectory) {
@@ -62,13 +68,15 @@ export function projectManagedMaskTurn(config, identity, stateDirectory) {
   const personalRoot = ensureDirectory(join(realpathSync(stateDirectory), 'xmy-native-workspaces'));
   const principalKey = createHash('sha256').update(identity.principalId, 'utf8').digest('hex');
   const workspace = ensureDirectory(join(personalRoot, principalKey));
-  seedFolder(publicWorkspace, workspace);
-  const memory = { ...config.memory, search: { ...config.memory?.search, rememberAcrossConversations: false } };
+  seedPublicRoleFiles(publicWorkspace, workspace);
+  const sharedSkills = join(publicWorkspace, 'skills');
+  const load = config.skills?.load;
+  const extraDirs = [...new Set([...(load?.extraDirs ?? []), sharedSkills])];
   return {
-    ...config, memory,
+    ...config,
+    skills: { ...config.skills, load: { ...load, extraDirs } },
     agents: {
       ...config.agents,
-      defaults: { ...config.agents.defaults, workspace, skipBootstrap: true },
       entries: {
         ...config.agents.entries,
         mask: { ...mask, workspace, skipBootstrap: true },

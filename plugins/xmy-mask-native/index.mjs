@@ -1,11 +1,13 @@
 import { createRequire } from 'node:module';
-import { isAbsolute } from 'node:path';
+import { isAbsolute, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createCompanyClient } from './company.mjs';
 import { openJournal } from './journal.mjs';
 import { openProactive, openSharedProactive } from './proactive.mjs';
 import { createPersonalTools } from './personal-data.mjs';
 import { createSharedWechatResolver, sharedWechatManagesAccount } from '../../services/mask-weixin/shared-identities.mjs';
 import { privateReporter, wechatOutputHook } from '../../services/mask-weixin/output.mjs';
+import { createOfficialWechatTurn } from '../../services/mask-weixin/official-turn.mjs';
 
 const channel = 'openclaw-weixin';
 const require = createRequire(import.meta.url);
@@ -114,29 +116,81 @@ function registerShared(api, config) {
   }
   const { buildAgentSessionKey, resolveAgentRoute } = require(config.routingSdkPath);
   const resolve = createSharedWechatResolver({ buildAgentSessionKey, resolveAgentRoute, stateDirectory });
-  const current = context => context?.getRuntimeConfig?.() ?? api.config;
+  const current = context => context?.getRuntimeConfig?.() ?? api.runtime.config?.current?.() ?? api.config;
 
   function ingressIdentity(event, context) {
     if (context?.channelId !== channel || event?.isGroup === true || event?.metadata?.isGroup === true ||
         typeof context.sessionKey !== 'string') return undefined;
-    const raw = context.senderId ?? event.senderId ?? event.from;
+    // Stock Tencent's direct-message claim carries From as the conversation ID.
+    const raw = context.senderId ?? event.senderId ?? (event.isGroup === false ? context.conversationId : undefined);
     return resolve(current(), { accountId: context.accountId, fromUserId: raw, sessionKey: context.sessionKey });
   }
 
-  api.on('before_dispatch', (event, context) => {
-    if (context?.channelId !== channel) return undefined;
-    try {
-      if (!sharedWechatManagesAccount(current(), context.accountId)) return undefined;
-    } catch {
-      return { handled: true };
-    }
-    return ingressIdentity(event, context) ? undefined : { handled: true };
-  });
+  let stock;
+  if (scoped && config.officialTransport === true) {
+    const stockPackage = api.config.plugins?.load?.paths?.find(path =>
+      path.endsWith('openclaw-weixin') && path.includes('@tencent-weixin'));
+    let markdownModule;
+    stock = createOfficialWechatTurn({
+      stateDirectory, current, resolve,
+      session: api.runtime.agent.session,
+      route: resolveAgentRoute,
+      report: privateReporter(config.outputGuard?.directory ?? join(stateDirectory, 'private-output')),
+      async renderWechatText(text) {
+        if (!stockPackage) return text;
+        markdownModule ??= import(pathToFileURL(join(stockPackage, 'dist/src/messaging/markdown-filter.js')));
+        const { StreamingMarkdownFilter } = await markdownModule;
+        const filter = new StreamingMarkdownFilter();
+        return filter.feed(text) + filter.flush();
+      },
+    });
+    api.on('reply_dispatch', stock.reply, { eligibleDispatchKinds: ['agent'] });
+    api.on('message_sending', stock.sending);
+    api.on('message_sent', stock.sent);
+  } else {
+    api.on('before_dispatch', (event, context) => {
+      if (context?.channelId !== channel) return;
+      try {
+        if (sharedWechatManagesAccount(current(), context.accountId) && !ingressIdentity(event, context)) {
+          return { handled: true };
+        }
+      } catch {
+        return { handled: true };
+      }
+    });
+  }
 
   const names = ['xmy_mask_capabilities', 'xmy_mask_dispatch', 'xmy_mask_memory', 'xmy_mask_files'];
   if (config.proactive) names.push('xmy_mask_notifications');
   api.registerTool({ contextVersion: 2, create(context) {
     if (context.agentId !== 'mask' || context.messageChannel !== channel || !context.sessionKey) return null;
+    if (stock) {
+      const owner = stock.memoryOwner(context);
+      if (!owner) return null;
+      const assertCurrent = () => {
+        context.assertInvocationCurrent();
+        if (stock.memoryOwner(context)?.sessionKey !== owner.sessionKey) {
+          throw new Error('Mask WeChat session ownership changed');
+        }
+      };
+      const tools = createPersonalTools(stateDirectory, owner, {
+        ...context, requesterSenderId: owner.fromUserId, assertInvocationCurrent: assertCurrent,
+      });
+      const identity = resolve(current(context), owner);
+      if (identity) {
+        const assertBusiness = () => {
+          assertCurrent();
+          const fresh = resolve(current(context), owner);
+          if (fresh?.principalId !== identity.principalId || fresh.bindingVersion !== identity.bindingVersion) {
+            throw new Error('Mask WeChat authority changed during the current turn');
+          }
+        };
+        const binding = { ...identity, peerId: identity.fromUserId };
+        tools.push(...companyTools(config, binding, assertBusiness));
+        if (config.proactive) tools.push(notificationTool(config.proactive, binding, stateDirectory, assertBusiness));
+      }
+      return tools;
+    }
     try {
       if (!sharedWechatManagesAccount(current(context), context.agentAccountId)) {
         const binding = config.binding;
@@ -223,7 +277,7 @@ function registerLegacyHooks(api, config, applies) {
 export default {
   id: 'xmy-mask-native',
   name: 'XMY Mask Native',
-  description: 'Restricts WeChat ingress to the enrolled principal and connects the Mask agent to authorized company tools.',
+  description: 'Private Mask workspaces and memory for native WeChat sessions, with optional authorized company tools.',
   register(api) {
     const config = api.pluginConfig ?? {};
     const binding = config.binding;
