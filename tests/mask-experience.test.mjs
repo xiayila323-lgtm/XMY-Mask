@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { openProactive } from '../plugins/xmy-mask-native/proactive.mjs';
-import { maskDirect, queueMaskTurn, checkNativeSend } from '../services/mask-weixin/experience.mjs';
+import { maskDirect, queueMaskTurn, checkNativeSend } from '../plugins/xmy-mask-native/weixin/experience.mjs';
 
 const bound = { accountId: 'bot-a', peerId: 'peer-a' };
 const t0 = Date.parse('2026-11-30T20:00:00+08:00');

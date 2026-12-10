@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { consumeSharedReminderPermit, hasSharedReminderPermit } from '../../plugins/xmy-mask-native/proactive.mjs';
+import { consumeSharedReminderPermit, hasSharedReminderPermit } from '../proactive.mjs';
 import { guardReplyPayload, guardText, ownedAttachment, userFailure } from './output.mjs';
 import { sameWechatBinding, sharedWechatManagesAccount } from './shared-identities.mjs';
 

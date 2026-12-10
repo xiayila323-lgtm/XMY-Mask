@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
-import { createWechatIdentityIndex } from '../../plugins/xmy-mask-native/wechat-identities.mjs';
+import { createWechatIdentityIndex } from '../wechat-identities.mjs';
 
 const channel = 'openclaw-weixin';
 const isIdentifier = value => typeof value === 'string' && value.length > 0 && !/[\s\u0000-\u001f\u007f]/u.test(value);

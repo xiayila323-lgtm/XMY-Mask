@@ -255,7 +255,7 @@ function trustedContext(identity, context) {
     context.sessionKey === identity.sessionKey && typeof context.assertInvocationCurrent === 'function';
 }
 
-function trustedDelivery(identity, context) {
+export function trustedDelivery(identity, context) {
   const route = context.deliveryContext;
   return route?.channel === channel && route.accountId === identity.accountId &&
     route.to === identity.fromUserId && typeof context.delivery?.send === 'function';

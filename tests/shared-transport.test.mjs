@@ -4,11 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deepEqual, equal, rejects, throws } from 'node:assert/strict';
 import { test } from 'node:test';
-import { verifiedSharedWechatIngress } from '../services/mask-weixin/experience.mjs';
+import { verifiedSharedWechatIngress } from '../plugins/xmy-mask-native/weixin/experience.mjs';
 import {
   guardWechatRequest, runWithVerifiedWechatReminder, runWithWechatAttachment, runWithWechatReply,
   stageWechatRemoteAttachment,
-} from '../services/mask-weixin/output.mjs';
+} from '../plugins/xmy-mask-native/weixin/output.mjs';
 
 const accounts = [
   { accountId: 'account-a', fromUserId: 'OpaquePeerA', principalId: 'principal-a', bindingVersion: 1 },

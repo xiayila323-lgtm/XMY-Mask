@@ -2,21 +2,22 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createOfficialWechatTurn } from '../services/mask-weixin/official-turn.mjs';
+import { createOfficialWechatTurn } from '../plugins/xmy-mask-native/weixin/official-turn.mjs';
 import { createPersonalTools } from '../plugins/xmy-mask-native/personal-data.mjs';
 
 const channel = 'openclaw-weixin';
 const key = (account, sender) => ['agent', 'mask', channel, account, 'direct', sender].join(':');
 
-function fixture(renderWechatText) {
+function fixture(renderWechatText, { travelSearch, resolve = () => undefined } = {}) {
   const state = mkdtempSync(join(tmpdir(), 'mask-native-chat-'));
   const publicWorkspace = join(state, 'public');
   mkdirSync(publicWorkspace);
   writeFileSync(join(publicWorkspace, 'IDENTITY.md'), '共享身份');
   mkdirSync(join(publicWorkspace, 'skills'));
   const saved = new Map();
+  const replies = new Map();
   const accounts = ['one', 'two'];
   mkdirSync(join(state, channel, 'accounts'), {recursive:true});
   const json = (file, value) => writeFileSync(join(state, channel, file), JSON.stringify(value));
@@ -42,18 +43,152 @@ function fixture(renderWechatText) {
   };
   const hooks=createOfficialWechatTurn({stateDirectory:state,current:()=>cfg,session,
     route:({accountId,peer})=>({agentId:'mask',sessionKey:key(accountId,peer.id)}),
-    resolve:()=>undefined, renderWechatText});
+    resolve, renderWechatText, travelSearch});
   const incoming=(id,overrides={})=>{
     const sender='peer-'+id;
     const ctx={AccountId:id,From:sender,To:sender,OriginatingTo:sender,OriginatingChannel:channel,
       Provider:channel,ChatType:'direct',SessionKey:key(id,sender),Body:'你好',...overrides};
     return hooks.reply({ctx,sessionKey:ctx.SessionKey,sendPolicy:'allow'}, {
-      cfg,dispatcher:{getQueuedCounts:()=>({})},recordProcessed(){},
-      turnAdoption:{adopt(){throw Error('ordinary chat must keep its native input');}},
+      cfg,dispatcher:{
+        getQueuedCounts:()=>({final:replies.get(id)?.length ?? 0}),
+        sendFinalReply(payload){
+          if (!replies.has(id)) replies.set(id, []);
+          replies.get(id).push(payload);
+          return true;
+        },
+      },recordProcessed(){},
+      turnAdoption:{adopt(){if (!travelSearch) throw Error('ordinary chat must keep its native input');},assertCurrent(){}},
     });
   };
-  return {hooks,state,cfg,saved,incoming,edits:()=>edits};
+  return {hooks,state,cfg,saved,replies,incoming,edits:()=>edits};
 }
+
+test('natural WeChat product search keeps the original words and sends text and poster through the original reply dispatcher', async () => {
+  const body = '帮我找个长沙出发的云南亲子团，人均 5000 左右';
+  const posterQuery = '我想要陕西的旅游海报产品';
+  const resultText = '云南亲子团，1 月 18 日出发，4980 元。';
+  const poster = 'https://cdn.example.invalid/poster.png';
+  const capabilityId = 'columbus.travel-products';
+  const calls = [];
+  const image = Buffer.from('poster fixture');
+  const f = fixture(undefined, {
+    resolve() { throw new Error('Travel products must not depend on a business principal'); },
+    travelSearch: {
+      capabilityId,
+      companyFor(identity) {
+        calls.push(identity.accountId);
+        return {
+          async list() { return { status: 'ok', capabilities: [{ id: capabilityId, level: 1, delivery: 'wechat' }] }; },
+          async dispatch(id, original) {
+            calls.push([id, original]);
+            return { action: 'completed', reply: resultText, mediaUrls: [poster] };
+          },
+        };
+      },
+      async readPoster({ url }) {
+        assert.equal(url, poster);
+        return { buffer: image, contentType: 'image/png' };
+      },
+    },
+  });
+
+  for (const ordinary of [
+    '帮我整理这份会议纪要', '云南有哪些地方适合亲子玩？', '帮我写一段云南亲子团的推广文案',
+    '查一下跟团游有哪些注意事项', '推荐一条长沙三日旅游线路', '帮我做一张陕西旅游海报',
+    '帮我设计一个陕西旅游海报产品的封面', '帮我规划三亚和万宁都去的行程',
+    '三亚和万宁都去的行程怎么规划', '预算 3000 元，三亚行程怎么规划',
+  ]) {
+    assert.equal(await f.incoming('one', { Body: ordinary }), undefined);
+  }
+  assert.deepEqual(calls, []);
+  assert.equal((await f.incoming('one', { Body: body, BodyForAgent: 'wrapper text' }))?.queuedFinal, true);
+  assert.deepEqual(calls, ['one', [capabilityId, body]]);
+  const [reply, media] = f.replies.get('one');
+  assert.deepEqual(reply, { text: resultText });
+  const sessionKey = key('one', 'peer-one');
+  assert.equal(dirname(media.mediaUrl), f.saved.get(sessionKey).spawnedCwd);
+  assert.deepEqual(readFileSync(media.mediaUrl), image);
+  const outbound = { to: 'peer-one', content: '', metadata: { channel, accountId: 'one', mediaUrls: [media.mediaUrl] } };
+  assert.equal(await f.hooks.sending(outbound, { channelId: channel, accountId: 'one', sessionKey, conversationId: 'peer-one' }), undefined);
+  assert.deepEqual(await f.hooks.sending({ ...outbound, to: 'peer-two' }, { channelId: channel, accountId: 'two' }), { cancel: true });
+  assert.equal(f.replies.has('two'), false);
+  assert.equal((await f.incoming('two', { Body: posterQuery }))?.queuedFinal, true);
+  assert.deepEqual(calls, ['one', [capabilityId, body], 'two', [capabilityId, posterQuery]]);
+  const [secondReply, secondMedia] = f.replies.get('two');
+  assert.deepEqual(secondReply, { text: resultText });
+  const secondSessionKey = key('two', 'peer-two');
+  assert.equal(dirname(secondMedia.mediaUrl), f.saved.get(secondSessionKey).spawnedCwd);
+  assert.notEqual(dirname(secondMedia.mediaUrl), dirname(media.mediaUrl));
+  assert.deepEqual(readFileSync(secondMedia.mediaUrl), image);
+});
+
+test('the requested Sanya and Wanning itinerary sends text and all seven posters in one WeChat turn', async () => {
+  const query = '我想要三亚和万宁都去的行程';
+  const reply = '三亚加万宁双地行程，可查询团期。';
+  const capabilityId = 'columbus.travel-products';
+  const urls = Array.from({ length: 7 }, (_, index) => 'https://cdn.example.invalid/poster-' + (index + 1) + '.png');
+  const searches = [];
+  const downloads = [];
+  const downloading = Promise.withResolvers();
+  const fifth = Promise.withResolvers();
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  const image = label => ({ buffer: Buffer.from(label), contentType: 'image/png' });
+  const f = fixture(undefined, {
+    travelSearch: {
+      capabilityId,
+      companyFor: () => ({
+        async list() { return { status: 'ok', capabilities: [{ id: capabilityId, delivery: 'wechat' }] }; },
+        async dispatch(id, original) {
+          searches.push([id, original]);
+          return { action: 'completed', reply, mediaUrls: urls };
+        },
+      }),
+      readPoster({ url }) {
+        downloads.push(url);
+        downloading.resolve();
+        const index = urls.indexOf(url);
+        if (index === 4) fifth.resolve();
+        if (index === 0) return first.promise;
+        if (index === 1) return second.promise;
+        return Promise.resolve(image(String(index + 1)));
+      },
+    },
+  });
+  const pending = f.incoming('one', { Body: query });
+  try {
+    const beganBeforeCompletion = await Promise.race([
+      downloading.promise.then(() => true),
+      pending.then(() => false),
+    ]);
+    assert.equal(beganBeforeCompletion, true);
+    assert.deepEqual(f.replies.get('one'), [{ text: reply }]);
+    assert.deepEqual(downloads.slice(0, 4), urls.slice(0, 4));
+    let timer;
+    try {
+      const started = await Promise.race([
+        fifth.promise.then(() => true),
+        new Promise(resolve => { timer = setTimeout(() => resolve(false), 1_000); }),
+      ]);
+      assert.equal(started, true, 'download the fifth poster while the first two are still pending');
+      assert.deepEqual(f.replies.get('one'), [{ text: reply }]);
+    } finally {
+      clearTimeout(timer);
+    }
+    second.resolve(image('2'));
+    first.resolve(image('1'));
+    assert.equal((await pending).queuedFinal, true);
+    const [, ...posters] = f.replies.get('one');
+    assert.deepEqual(searches, [[capabilityId, query]]);
+    assert.deepEqual(downloads, urls);
+    assert.ok(posters.every(item => Object.keys(item).length === 1 && item.mediaUrl.endsWith('.png')));
+    assert.deepEqual(posters.map(item => readFileSync(item.mediaUrl)), ['1', '2', '3', '4', '5', '6', '7'].map(label => image(label).buffer));
+  } finally {
+    first.resolve(image('1'));
+    second.resolve(image('2'));
+    await pending;
+  }
+});
 
 test('paired WeChat users keep the original dispatch and separate native workspaces without business bindings', async()=>{
   const f=fixture();

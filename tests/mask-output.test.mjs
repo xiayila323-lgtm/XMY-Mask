@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { guardReplyPayload, guardText, guardWechatItems, guardWechatRequest, retryBeforeDelivery, userFailure, wechatOutputHook } from '../services/mask-weixin/output.mjs';
+import { guardReplyPayload, guardText, guardWechatItems, guardWechatRequest, retryBeforeDelivery, userFailure, wechatOutputHook } from '../plugins/xmy-mask-native/weixin/output.mjs';
 
 const runtimeStack = String.raw`node:fs:561
 Error: EPERM: operation not permitted, open 'C:\Users\test\private\file.txt'

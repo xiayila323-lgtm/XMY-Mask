@@ -1,4 +1,5 @@
 import { redact } from './privacy.mjs';
+import { columbusCapability, requestColumbusTourProducts } from './columbus.mjs';
 
 const unavailable = { action: 'unavailable' };
 const denied = { action: 'denied' };
@@ -12,9 +13,15 @@ function httpsOrigin(value) {
   return undefined;
 }
 
-export function createCompanyClient({ endpoint, credential, binding, fetchImpl = fetch }) {
+export function createCompanyClient({ endpoint, credential, binding, columbus, columbusCredential, wechatOwner, fetchImpl = fetch }) {
   const origin = httpsOrigin(endpoint);
   const configured = Boolean(origin && credential && binding?.principalId);
+  const opcOrigin = httpsOrigin(columbus?.origin);
+  const columbusAllowed = Boolean(opcOrigin && safeId(columbus?.companyId) &&
+    wechatOwner?.accountId && wechatOwner.fromUserId && wechatOwner.sessionKey);
+  const catalog = (status, capabilities = []) => columbusAllowed
+    ? { status: 'ok', capabilities: [columbusCapability, ...capabilities] }
+    : { status, capabilities };
 
   async function post(path, data, requestId) {
     if (!configured) throw Error('company_unconfigured');
@@ -41,26 +48,36 @@ export function createCompanyClient({ endpoint, credential, binding, fetchImpl =
   }
 
   return {
-    async list() {
-      if (!configured) return { status: 'unconfigured', capabilities: [] };
+    async list({ assertBusiness } = {}) {
+      if (!configured) return catalog('unconfigured');
       try {
+        assertBusiness?.();
         const result = await post('capabilities:list', {});
-        if (!Array.isArray(result.capabilities)) return { status: result.action ?? 'unavailable', capabilities: [] };
+        if (!Array.isArray(result.capabilities)) return catalog(result.action ?? 'unavailable');
         const capabilities = result.capabilities.filter((entry) => entry && safeId(entry.id) &&
-          typeof entry.name === 'string' && [1, 2, 3].includes(entry.level)).slice(0, 100);
-        return { status: 'ok', capabilities: capabilities.map(({ id, name, description, level }) => ({
+          typeof entry.name === 'string' && [1, 2, 3].includes(entry.level) && entry.id !== columbusCapability.id).slice(0, 100);
+        return catalog('ok', capabilities.map(({ id, name, description, level }) => ({
           id, name: name.slice(0, 120), description: typeof description === 'string' ? description.slice(0, 400) : '', level,
-        })) };
+        })));
       } catch {
-        return { status: 'unavailable', capabilities: [] };
+        return catalog('unavailable');
       }
     },
 
-    async dispatch(capabilityId, query, requestId) {
-      if (!configured) return { action: 'unconfigured' };
+    async dispatch(capabilityId, query, requestId, { signal, assertCurrent } = {}) {
+      const useColumbus = capabilityId === columbusCapability.id;
+      if (useColumbus ? !columbus : !configured) return { action: 'unconfigured' };
       if (!safeId(capabilityId) || !safeId(requestId) || typeof query !== 'string' ||
           !query.trim() || query.length > 12000) return denied;
+      if (useColumbus && !columbusAllowed) return denied;
       try {
+        if (useColumbus) {
+          assertCurrent?.();
+          return await requestColumbusTourProducts({
+            origin: opcOrigin, companyId: columbus.companyId, credential: columbusCredential,
+            query, requestId, signal, fetchImpl,
+          });
+        }
         const permission = await post('authorizations:check', { capabilityId }, requestId);
         const payload = { capabilityId, context: redact(query), requestId };
         if (permission.action === 'invoke' && [1, 2].includes(permission.level)) {

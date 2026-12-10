@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import maskPlugin from '../plugins/xmy-mask-native/index.mjs';
-import { createSharedWechatResolver, sharedWechatManagesAccount } from '../services/mask-weixin/shared-identities.mjs';
+import { isTourProductSearch } from '../plugins/xmy-mask-native/columbus.mjs';
+import { nativeSessionWorkspace } from '../plugins/xmy-mask-native/weixin/managed-turn.mjs';
+import { createSharedWechatResolver, sharedWechatManagesAccount } from '../plugins/xmy-mask-native/weixin/shared-identities.mjs';
 
 const channelId = 'openclaw-weixin';
 const buildAgentSessionKey = ({ agentId, channel, accountId, peer }) =>
@@ -15,6 +18,20 @@ const key = binding => buildAgentSessionKey({
   agentId: 'mask', channel: channelId, accountId: binding.accountId, peer: { id: binding.fromUserId },
 });
 const owner = binding => ({ sessionKey: key(binding), principalId: binding.principalId });
+
+test('the native Mask plugin can load from an isolated package snapshot', async t => {
+  const temporary = realpathSync(tmpdir());
+  const staging = realpathSync(mkdtempSync(join(temporary, 'mask-plugin-package-')));
+  t.after(() => {
+    if (dirname(staging) === temporary) rmSync(staging, { recursive: true, force: true });
+  });
+  const packageRoot = fileURLToPath(new URL('../plugins/xmy-mask-native/', import.meta.url));
+  const snapshot = join(staging, 'snapshot');
+  cpSync(packageRoot, snapshot, { recursive: true });
+  const { default: plugin } = await import(pathToFileURL(join(snapshot, 'index.mjs')).href);
+  assert.equal(plugin.id, 'xmy-mask-native');
+  assert.equal(typeof plugin.register, 'function');
+});
 
 function setup(t, { managedAccountIds, routeFor } = {}) {
   const temp = realpathSync(tmpdir());
@@ -149,6 +166,121 @@ test('the shared plugin preserves other agents and the separate legacy Mask bind
   assert.equal(hooks.has('before_prompt_build'), false);
   assert.equal(hooks.has('before_tool_call'), false);
   assert.equal(factory.create({ ...context, messageChannel: 'webchat' }), null);
+});
+
+test('a native WeChat session sees Columbus without an account pin or a business binding', async t => {
+  const { cfg, stateDirectory } = setup(t, { managedAccountIds: [a.accountId, b.accountId] });
+  const routingSdkPath = join(stateDirectory, 'routing.cjs');
+  writeFileSync(routingSdkPath, [
+    'const buildAgentSessionKey = ' + buildAgentSessionKey.toString() + ';',
+    'const resolveAgentRoute = params => ({ agentId: "mask", sessionKey: buildAgentSessionKey({ ...params, agentId: "mask" }) });',
+    'module.exports = { buildAgentSessionKey, resolveAgentRoute };',
+  ].join('\n'));
+  const accountsDirectory = join(stateDirectory, channelId, 'accounts');
+  mkdirSync(accountsDirectory, { recursive: true });
+  writeFileSync(join(stateDirectory, channelId, 'accounts.json'), JSON.stringify([a.accountId, b.accountId]));
+  writeFileSync(join(accountsDirectory, b.accountId + '.json'), JSON.stringify({ userId: b.fromUserId, token: 'test-token' }));
+  writeFileSync(join(accountsDirectory, b.accountId + '.context-tokens.json'), JSON.stringify({ [b.fromUserId]: 'test-context' }));
+
+  const pluginConfig = cfg.plugins.entries['xmy-mask-native'].config;
+  const publicWorkspace = join(stateDirectory, 'public');
+  mkdirSync(publicWorkspace);
+  Object.assign(pluginConfig, {
+    officialTransport: true, publicWorkspace, routingSdkPath,
+    columbus: { origin: 'https://opc.example.invalid', companyId: 'example-company' },
+  });
+  const workspace = nativeSessionWorkspace(cfg, stateDirectory, key(b), true);
+  const delivery = [];
+  const hooks = new Map();
+  let rejectedPoster;
+  let factory;
+  maskPlugin.register({
+    config: cfg, pluginConfig,
+    runtime: {
+      state: { resolveStateDir: () => stateDirectory },
+      agent: { session: {
+        async getSessionEntryAsync({ sessionKey }) {
+          if (sessionKey === key(b)) return { spawnedCwd: workspace, sessionRoot: workspace, permissionMode: 'workspace' };
+        },
+      } },
+      channel: { media: {
+        async readRemoteMediaBuffer({ url }) { return { contentType: 'image/png', buffer: Buffer.from(url) }; },
+      } },
+    },
+    on(name, handler, options) { hooks.set(name, { handler, options }); },
+    registerTool(registration) { factory = registration; },
+  });
+  const context = {
+    agentId: 'mask', messageChannel: channelId, agentAccountId: b.accountId,
+    requesterSenderId: b.fromUserId, sessionKey: key(b), assertInvocationCurrent() {},
+    deliveryContext: { channel: channelId, accountId: b.accountId, to: b.fromUserId },
+    delivery: { async send(payload) {
+      if (rejectedPoster && payload.mediaUrl && readFileSync(payload.mediaUrl, 'utf8') === rejectedPoster) {
+        throw new Error('provider rejected image');
+      }
+      delivery.push(payload);
+    } },
+  };
+  const calls = [];
+  const followUp = '这两个地方能放在同一个团里吗？';
+  const resultText = '三亚和万宁五日同游。';
+  const sources = ['https://poster.example.invalid/a.png', 'https://poster.example.invalid/b.png', 'https://poster.example.invalid/c.png'];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push(body);
+    const summary = body.message === followUp ? 'event: final_summary\ndata: ' + JSON.stringify({
+      message_id: 'final', content: resultText, media: sources.map(url => ({ type: 'image', url })),
+    }) + '\n\n' : '';
+    return new Response(summary + 'event: done\ndata: {"ok":true}\n\n', { headers: { 'content-type': 'text/event-stream' } });
+  });
+  const tools = factory.create(context);
+  const catalog = tools.find(tool => tool.name === 'xmy_mask_capabilities');
+  assert.ok(catalog);
+  const dispatch = tools.find(tool => tool.name === 'xmy_mask_dispatch');
+  assert.ok(dispatch);
+  assert.deepEqual(JSON.parse((await catalog.execute()).content[0].text).capabilities.map(capability => capability.id), ['columbus.travel-products']);
+  assert.equal(factory.create({ ...context, messageChannel: 'webchat' }), null);
+
+  const capabilityId = 'columbus.travel-products';
+  const query = '我想要陕西的旅游海报产品';
+  assert.deepEqual(dispatch.parameters.required, ['query']);
+  assert.deepEqual(dispatch.parameters.properties.capability_id, dispatch.parameters.properties.capabilityId);
+  const execute = async args => JSON.parse((await dispatch.execute('test-dispatch', args)).content[0].text);
+  for (const args of [{ capability_id: capabilityId, query }, { capabilityId, query }]) {
+    const result = await execute(args);
+    assert.equal(result.action, 'empty');
+    assert.match(result.reply, /无法确认.*匹配产品/u);
+  }
+  assert.deepEqual(calls.map(call => call.message), [query, query]);
+  assert.equal((await execute({ query })).action, 'invalid_arguments');
+  assert.equal((await execute({ capabilityId, capability_id: 'other', query })).action, 'invalid_arguments');
+  assert.equal(calls.length, 2);
+
+  assert.equal(isTourProductSearch(followUp), false);
+  const result = await execute({ capabilityId, query: followUp });
+  assert.equal(result.delivery, 'submitted');
+  assert.equal(result.postersSubmitted, 3);
+  assert.equal('mediaUrls' in result, false);
+  assert.deepEqual(delivery[0], { text: resultText });
+  const posters = delivery.slice(1);
+  assert.deepEqual(posters.map(({ mediaUrl }) => dirname(mediaUrl)), [workspace, workspace, workspace]);
+  assert.deepEqual(posters.map(({ mediaUrl }) => readFileSync(mediaUrl, 'utf8')), sources);
+  assert.equal(calls.at(-1).message, followUp);
+  assert.equal(factory.create({ ...context, deliveryContext: { ...context.deliveryContext, to: a.fromUserId } }), null);
+
+  delivery.length = 0;
+  rejectedPoster = sources[1];
+  const partial = await execute({ capabilityId, query: followUp });
+  assert.equal(partial.delivery, 'submitted');
+  assert.equal(partial.postersSubmitted, 2);
+  assert.deepEqual(delivery.filter(item => item.mediaUrl).map(item => readFileSync(item.mediaUrl, 'utf8')), [sources[0], sources[2]]);
+  assert.match(delivery.at(-1).text, /1 张海报.*发送/u);
+
+  const promptHook = hooks.get('before_prompt_build');
+  const promptContext = { agentId: 'mask', channel: channelId, sessionKey: key(b) };
+  assert.match(promptHook.handler({}, promptContext).appendSystemContext, /columbus\.travel-products/u);
+  assert.equal(promptHook.handler({}, { ...promptContext, agentId: 'main' }), undefined);
+  assert.equal(promptHook.handler({}, { ...promptContext, sessionKey: 'agent:mask:dashboard:private' }), undefined);
 });
 
 test('an invalid snapshot cannot reserve historical ownership of an unused session', t => {

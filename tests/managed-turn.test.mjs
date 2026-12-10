@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { projectManagedMaskTurn } from '../services/mask-weixin/managed-turn.mjs';
+import { projectManagedMaskTurn } from '../plugins/xmy-mask-native/weixin/managed-turn.mjs';
 
 test('managed turns get separate workspaces and preserve native capabilities', t => {
   const state = mkdtempSync(join(tmpdir(), 'xmy-workspace-'));

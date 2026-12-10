@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { openSharedProactive } from '../plugins/xmy-mask-native/proactive.mjs';
-import { createOfficialWechatOutput } from '../services/mask-weixin/official-output.mjs';
+import { createOfficialWechatOutput } from '../plugins/xmy-mask-native/weixin/official-output.mjs';
 
 const channel = 'openclaw-weixin';
 const identity = suffix => ({

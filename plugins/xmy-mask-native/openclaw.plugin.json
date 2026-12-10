@@ -1,7 +1,7 @@
 {
   "id": "xmy-mask-native",
   "name": "XMY Mask Native",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "contracts": {"tools": ["xmy_mask_capabilities", "xmy_mask_dispatch", "xmy_mask_notifications", "xmy_mask_memory", "xmy_mask_files"]},
   "configSchema": {
     "type": "object",
@@ -33,6 +33,24 @@
         }
       },
       "companyOrigin": {"type": "string"},
+      "columbus": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["origin", "companyId"],
+        "properties": {
+          "origin": {"type": "string", "pattern": "^https://"},
+          "companyId": {"type": "string", "pattern": "^[a-zA-Z0-9_.:-]{1,160}$"},
+          "posterDns": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["host", "endpoint"],
+            "properties": {
+              "host": {"type": "string", "pattern": "^[a-z0-9.-]+$", "maxLength": 253},
+              "endpoint": {"type": "string", "pattern": "^https://"}
+            }
+          }
+        }
+      },
       "outputGuard": {
         "type": "object",
         "additionalProperties": false,

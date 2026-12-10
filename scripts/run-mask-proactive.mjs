@@ -4,9 +4,9 @@ import { dirname, isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { openProactive, openSharedProactive, skippedDelivery } from '../plugins/xmy-mask-native/proactive.mjs';
-import { maskDirect } from '../services/mask-weixin/experience.mjs';
-import { guardText, logException, privateReporter, retryBeforeDelivery } from '../services/mask-weixin/output.mjs';
-import { createSharedWechatResolver, loadSharedWechatBindings } from '../services/mask-weixin/shared-identities.mjs';
+import { maskDirect } from '../plugins/xmy-mask-native/weixin/experience.mjs';
+import { guardText, logException, privateReporter, retryBeforeDelivery } from '../plugins/xmy-mask-native/weixin/output.mjs';
+import { createSharedWechatResolver, loadSharedWechatBindings } from '../plugins/xmy-mask-native/weixin/shared-identities.mjs';
 
 const exec = promisify(execFile);
 const channel = 'openclaw-weixin';

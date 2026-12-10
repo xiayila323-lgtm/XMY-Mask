@@ -20,6 +20,32 @@
 | Skill 版本和配置 | Skill ID、版本、散列、审核状态、渠道配置版本 | 生产拉取批准版本；支持差异和回滚。候选写入与正式发布权限独立。 |
 | 公司知识查询 | 服务凭证、主理人授权范围、检索问题、结果上限 | 只读返回授权内容及来源。 |
 
+## 微信查享梦游旅游产品
+
+哥伦布通过现有 `xmy_mask_capabilities` 登记为 `columbus.travel-products`，由 `xmy_mask_dispatch` 调用。旅游产品查询继承腾讯微信插件已验证的连接和 OpenClaw 的 Mask 会话路由。其他公司专业能力继续使用原有的目录和 JSON 授权接口。
+
+本地联调使用腾讯原版微信插件、现有的 Mask 微信会话路由，以及 `xmy-mask-native` 的原生腾讯通道模式（`officialTransport: true` 与已有 `managedAccountIds` 设置）。在 `plugins.entries.xmy-mask-native.config` 合并下列字段。
+
+```json
+{
+  "columbus": {
+    "origin": "https://opc.example.invalid",
+    "companyId": "__OPC_COMPANY_ID__"
+  }
+}
+```
+
+- `columbus.origin`、`columbus.companyId` 和 Gateway 环境变量 `XMY_MASK_OPC_TOKEN` 用于 OPC 接口。服务凭证留在运行环境。已通过腾讯微信渠道连接到 Mask 的微信用户沿用原授权。
+- 测试环境支持通过 `POST /api/v1/auth/login` 获取测试管理员的 `company_id` 和 `access_token`。把同一次登录返回的值分别用于 `columbus.companyId` 和 `XMY_MASK_OPC_TOKEN`。有效的管理员 Bearer Token 可通过流式接口的服务签名校验。
+- Mask 每次请求优先读取 Gateway 状态目录 `.env` 中的 `XMY_MASK_OPC_TOKEN`，可在不重启 Gateway 的情况下轮换。文件或该字段缺失时使用进程环境。文件读取失败或显式留空时，视为当前缺少可用凭证。
+- OPC 按 Company-ID 和 `app_id` 保留工作流追问状态。同一个测试 Company-ID 下只使用合成测试需求。正式多主理人开放前，需要 OPC 提供并验证按主理人分开的查询上下文。
+- `POST /api/v1/studio/chat/stream` 使用工作流 `app_4b778a057b8044039bed93fb`。请求 `message` 取当前微信原话。最终正文按 `message_id` 合并。只收到工作流步骤时，成功结束后交付明确标记为最终输出的已完成消息。海报从最终结果的结构化媒体读取，由原会话通过腾讯插件回传。空响应和查询失败会分别提示，只有哥伦布明确给出无匹配结果时才报告无匹配。中间步骤、用量和原始错误留在内部。
+- 开发机代理给资源域名返回 Fake-IP 时，可设置 `columbus.posterDns.host` 为资源域名，`columbus.posterDns.endpoint` 为其 DNS-over-HTTPS 解析接口。解析结果仍由 OpenClaw 原生媒体接口校验和固定，其他域名走系统 DNS。
+
+实机验收用已授权的微信账号发送一条正常的找团需求，核对同一会话的产品正文、哥伦布实际返回的海报和手机收件状态。 [哥伦布 API 文档](https://testserver-opc.xmy.club/#/apps/app_4b778a057b8044039bed93fb?tab=api)
+
+2026-12-03 测试环境健康检查返回 HTTP 200。仅携带 Company-ID 直连流式接口时返回 `401 missing_opc_service_signature`。已核对 OPC 测试接入说明的管理员 Bearer 方式，真实调用待配置有效令牌。默认 DNS 把公司资源域名解析为代理的 Fake-IP，原生媒体校验拒绝下载。使用公网 DNS 解析后，安装版 OpenClaw 媒体接口读回了三张 JPEG。
+
 ## 第一阶段已运行的模拟合同
 
 `POST /v1/events:upsert` 由同步服务使用本机模拟后台凭证调用。请求示例：
