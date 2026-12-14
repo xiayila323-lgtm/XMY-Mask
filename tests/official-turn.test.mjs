@@ -10,7 +10,7 @@ import { createPersonalTools } from '../plugins/xmy-mask-native/personal-data.mj
 const channel = 'openclaw-weixin';
 const key = (account, sender) => ['agent', 'mask', channel, account, 'direct', sender].join(':');
 
-function fixture(renderWechatText, { travelSearch, resolve = () => undefined } = {}) {
+function fixture(renderWechatText, { opc, report, resolve = () => undefined } = {}) {
   const state = mkdtempSync(join(tmpdir(), 'mask-native-chat-'));
   const publicWorkspace = join(state, 'public');
   mkdirSync(publicWorkspace);
@@ -43,7 +43,7 @@ function fixture(renderWechatText, { travelSearch, resolve = () => undefined } =
   };
   const hooks=createOfficialWechatTurn({stateDirectory:state,current:()=>cfg,session,
     route:({accountId,peer})=>({agentId:'mask',sessionKey:key(accountId,peer.id)}),
-    resolve, renderWechatText, travelSearch});
+    resolve, report, renderWechatText, opc});
   const incoming=(id,overrides={})=>{
     const sender='peer-'+id;
     const ctx={AccountId:id,From:sender,To:sender,OriginatingTo:sender,OriginatingChannel:channel,
@@ -57,36 +57,39 @@ function fixture(renderWechatText, { travelSearch, resolve = () => undefined } =
           return true;
         },
       },recordProcessed(){},
-      turnAdoption:{adopt(){if (!travelSearch) throw Error('ordinary chat must keep its native input');},assertCurrent(){}},
+      turnAdoption:{adopt(){throw Error('the model must receive the original input');},assertCurrent(){}},
     });
   };
-  return {hooks,state,cfg,saved,replies,incoming,edits:()=>edits};
+  const deliver = (id, result, overrides = {}) => {
+    const sender = 'peer-' + id;
+    const context = {
+      agentId: 'mask', messageChannel: channel, agentAccountId: id, requesterSenderId: sender,
+      sessionKey: key(id, sender), deliveryContext: { channel, accountId:id, to:sender },
+      delivery: { async send(payload) {
+        if (!replies.has(id)) replies.set(id, []);
+        replies.get(id).push(payload);
+      } },
+    };
+    const owner = hooks.memoryOwner(context);
+    return hooks.deliverOpcResult(result, owner, { ...context, ...overrides }, () => {
+      assert.equal(hooks.memoryOwner(context)?.sessionKey, context.sessionKey);
+    });
+  };
+  return {hooks,state,cfg,saved,replies,incoming,deliver,edits:()=>edits};
 }
 
-test('natural WeChat product search keeps the original words and sends text and poster through the original reply dispatcher', async () => {
+test('the native model gets every original query and OPC results return to the originating WeChat session', async () => {
   const body = '帮我找个长沙出发的云南亲子团，人均 5000 左右';
   const posterQuery = '我想要陕西的旅游海报产品';
   const resultText = '云南亲子团，1 月 18 日出发，4980 元。';
   const poster = 'https://cdn.example.invalid/poster.png';
-  const capabilityId = 'columbus.travel-products';
-  const calls = [];
   const image = Buffer.from('poster fixture');
+  const downloads = [];
   const f = fixture(undefined, {
-    resolve() { throw new Error('Travel products must not depend on a business principal'); },
-    travelSearch: {
-      capabilityId,
-      companyFor(identity) {
-        calls.push(identity.accountId);
-        return {
-          async list() { return { status: 'ok', capabilities: [{ id: capabilityId, level: 1, delivery: 'wechat' }] }; },
-          async dispatch(id, original) {
-            calls.push([id, original]);
-            return { action: 'completed', reply: resultText, mediaUrls: [poster] };
-          },
-        };
-      },
-      async readPoster({ url }) {
-        assert.equal(url, poster);
+    resolve() { throw new Error('OPC must not depend on a business principal'); },
+    opc: {
+      async readMedia({ url }) {
+        downloads.push(url);
         return { buffer: image, contentType: 'image/png' };
       },
     },
@@ -96,13 +99,15 @@ test('natural WeChat product search keeps the original words and sends text and 
     '帮我整理这份会议纪要', '云南有哪些地方适合亲子玩？', '帮我写一段云南亲子团的推广文案',
     '查一下跟团游有哪些注意事项', '推荐一条长沙三日旅游线路', '帮我做一张陕西旅游海报',
     '帮我设计一个陕西旅游海报产品的封面', '帮我规划三亚和万宁都去的行程',
-    '三亚和万宁都去的行程怎么规划', '预算 3000 元，三亚行程怎么规划',
+    '三亚和万宁都去的行程怎么规划', '预算 3000 元，三亚行程怎么规划', '给我写一段朋友圈文案',
   ]) {
     assert.equal(await f.incoming('one', { Body: ordinary }), undefined);
   }
-  assert.deepEqual(calls, []);
-  assert.equal((await f.incoming('one', { Body: body, BodyForAgent: 'wrapper text' }))?.queuedFinal, true);
-  assert.deepEqual(calls, ['one', [capabilityId, body]]);
+  assert.equal(await f.incoming('one', { Body: body, BodyForAgent: 'wrapper text' }), undefined);
+  assert.deepEqual(downloads, []);
+  assert.equal(f.replies.size, 0);
+  const result = { action: 'completed', reply: resultText, mediaUrls: [poster] };
+  assert.deepEqual(await f.deliver('one', result), { delivery:'submitted', mediaAvailable:1, mediaSubmitted:1 });
   const [reply, media] = f.replies.get('one');
   assert.deepEqual(reply, { text: resultText });
   const sessionKey = key('one', 'peer-one');
@@ -112,8 +117,9 @@ test('natural WeChat product search keeps the original words and sends text and 
   assert.equal(await f.hooks.sending(outbound, { channelId: channel, accountId: 'one', sessionKey, conversationId: 'peer-one' }), undefined);
   assert.deepEqual(await f.hooks.sending({ ...outbound, to: 'peer-two' }, { channelId: channel, accountId: 'two' }), { cancel: true });
   assert.equal(f.replies.has('two'), false);
-  assert.equal((await f.incoming('two', { Body: posterQuery }))?.queuedFinal, true);
-  assert.deepEqual(calls, ['one', [capabilityId, body], 'two', [capabilityId, posterQuery]]);
+  assert.equal(await f.incoming('two', { Body: posterQuery }), undefined);
+  assert.equal((await f.deliver('two', result)).delivery, 'submitted');
+  assert.deepEqual(downloads, [poster, poster]);
   const [secondReply, secondMedia] = f.replies.get('two');
   assert.deepEqual(secondReply, { text: resultText });
   const secondSessionKey = key('two', 'peer-two');
@@ -122,12 +128,97 @@ test('natural WeChat product search keeps the original words and sends text and 
   assert.deepEqual(readFileSync(secondMedia.mediaUrl), image);
 });
 
+test('OPC document attachments retain office extensions and bytes without trusting paths or forwarding credentials', async () => {
+  const remote = 'https://cdn.example.invalid/asset';
+  const contents = Buffer.from('PK\u0003\u0004 fixture');
+  const called = [];
+  const f = fixture(undefined, { opc: {
+    async readMedia(options) {
+      called.push(options);
+      return { buffer: contents, contentType: 'application/octet-stream' };
+    },
+  } });
+  await f.incoming('one');
+  const file = { url: remote, name: '../../逃逸/稿件.docx', mime: '' };
+  const result = { files: [
+    file, { ...file, name: '备份.exe', mime: 'application/pdf' },
+    { ...file, url: 'file:///tmp/confidential' }, { ...file, url: 'https://user:secret@example.invalid/a' },
+  ] };
+  const mismatch = await f.deliver('one', result, {deliveryContext:{ channel, accountId:'two', to:'peer-two' }});
+  assert.equal(mismatch.delivery, 'unavailable');
+  assert.equal(called.length, 0);
+  assert.deepEqual(await f.deliver('one', result), { delivery: 'submitted', mediaAvailable:4, mediaSubmitted:2 });
+  assert.equal(called.length, 2);
+  for (const request of called) {
+    assert.equal(request.url, remote);
+    assert.equal(request.requestInit.headers, undefined);
+    assert.equal(request.maxBytes, undefined, 'respect OpenClaw media size handling');
+    assert.equal(request.timeoutMs, undefined, 'keep the native download timeout');
+  }
+  const [doc, pdf, notice] = f.replies.get('one');
+  assert.match(doc.mediaUrl, /opc-[a-f0-9-]+\.docx$/u);
+  assert.match(pdf.mediaUrl, /opc-[a-f0-9-]+\.pdf$/u);
+  assert.match(notice.text, /2 个附件.*无法读取/u);
+  assert.equal(dirname(doc.mediaUrl), f.saved.get(key('one', 'peer-one')).spawnedCwd);
+  assert.deepEqual(readFileSync(doc.mediaUrl), contents);
+  assert.equal(f.replies.has('two'),false);
+});
+
+test('OPC rejects login pages and JSON errors without dropping valid documents', async () => {
+  const samples = [
+    ['text/html; charset=utf-8', '<form>登录</form>'],
+    ['application/json', '{"error":"expired"}'],
+    ['application/problem+json', '{"detail":"not found"}'],
+    ['application/octet-stream', '\ufeff  <!DOCTYPE html><html>登录</html>'],
+    ['application/pdf', '  {"error":"invalid signature"}'],
+    ['application/pdf', '%PDF-1.7\noriginal'],
+  ];
+  const f = fixture(undefined, { opc: {
+    async readMedia({ url }) {
+      const [contentType, body] = samples[Number(new URL(url).pathname.slice(1))];
+      return { buffer: Buffer.from(body), contentType };
+    },
+  } });
+  await f.incoming('one');
+  const files = samples.map((_, i) => ({ url: 'https://cdn.example.invalid/' + i, name: '稿件.pdf', mime: 'application/pdf' }));
+  const result = await f.deliver('one', { reply: '请查收', files });
+  assert.deepEqual(result, { delivery: 'submitted', mediaAvailable: 6, mediaSubmitted: 1 });
+  const [body, pdf, notice] = f.replies.get('one');
+  assert.equal(body.text, '请查收');
+  assert.match(pdf.mediaUrl, /\.pdf$/u);
+  assert.deepEqual(readFileSync(pdf.mediaUrl), Buffer.from(samples.at(-1)[1]));
+  assert.match(notice.text, /5 个附件.*无法读取/u);
+});
+
+test('OPC media download errors exclude signed URLs from diagnostics and WeChat', async () => {
+  const diagnostics = [];
+  const f = fixture(undefined, {
+    report: row => diagnostics.push(row),
+    opc: { async readMedia({ url }) { throw Object.assign(new Error('Failed: ' + url), { code: url, stderr: url }); } },
+  });
+  await f.incoming('one');
+  const result = await f.deliver('one', { mediaUrls: ['https://cdn.example.invalid/image?signature=private-value'] });
+  assert.equal(result.mediaSubmitted, 0);
+  assert.equal(diagnostics[0].source, 'opc-media');
+  assert.doesNotMatch(JSON.stringify([diagnostics, result, f.replies.get('one')]), /cdn\.example|private-value/u);
+});
+
+test('dynamically refreshed OPC credentials stay out of WeChat replies and diagnostics', async () => {
+  const secret = 'dummy-rotated-value';
+  const diagnostics = [];
+  const f = fixture(undefined, { report: row => diagnostics.push(row), opc: { currentToken: () => secret } });
+  await f.incoming('one');
+  const event = { to: 'peer-one', content: 'text ' + secret, metadata: { channel, accountId: 'one' } };
+  const preflight = { channelId: channel, accountId:'one', sessionKey:key('one','peer-one'), conversationId:'peer-one' };
+  const safe = await f.hooks.sending(event, preflight);
+  assert.ok(safe.content && !safe.content.includes(secret));
+  assert.ok(diagnostics.length && !JSON.stringify(diagnostics).includes(secret));
+});
+
 test('the requested Sanya and Wanning itinerary sends text and all seven posters in one WeChat turn', async () => {
   const query = '我想要三亚和万宁都去的行程';
   const reply = '三亚加万宁双地行程，可查询团期。';
-  const capabilityId = 'columbus.travel-products';
   const urls = Array.from({ length: 7 }, (_, index) => 'https://cdn.example.invalid/poster-' + (index + 1) + '.png');
-  const searches = [];
   const downloads = [];
   const downloading = Promise.withResolvers();
   const fifth = Promise.withResolvers();
@@ -135,16 +226,8 @@ test('the requested Sanya and Wanning itinerary sends text and all seven posters
   const second = Promise.withResolvers();
   const image = label => ({ buffer: Buffer.from(label), contentType: 'image/png' });
   const f = fixture(undefined, {
-    travelSearch: {
-      capabilityId,
-      companyFor: () => ({
-        async list() { return { status: 'ok', capabilities: [{ id: capabilityId, delivery: 'wechat' }] }; },
-        async dispatch(id, original) {
-          searches.push([id, original]);
-          return { action: 'completed', reply, mediaUrls: urls };
-        },
-      }),
-      readPoster({ url }) {
+    opc: {
+      readMedia({ url }) {
         downloads.push(url);
         downloading.resolve();
         const index = urls.indexOf(url);
@@ -155,7 +238,8 @@ test('the requested Sanya and Wanning itinerary sends text and all seven posters
       },
     },
   });
-  const pending = f.incoming('one', { Body: query });
+  assert.equal(await f.incoming('one', { Body: query }), undefined);
+  const pending = f.deliver('one', { action: 'completed', reply, mediaUrls: urls });
   try {
     const beganBeforeCompletion = await Promise.race([
       downloading.promise.then(() => true),
@@ -177,9 +261,8 @@ test('the requested Sanya and Wanning itinerary sends text and all seven posters
     }
     second.resolve(image('2'));
     first.resolve(image('1'));
-    assert.equal((await pending).queuedFinal, true);
+    assert.deepEqual(await pending, { delivery: 'submitted', mediaAvailable: 7, mediaSubmitted: 7 });
     const [, ...posters] = f.replies.get('one');
-    assert.deepEqual(searches, [[capabilityId, query]]);
     assert.deepEqual(downloads, urls);
     assert.ok(posters.every(item => Object.keys(item).length === 1 && item.mediaUrl.endsWith('.png')));
     assert.deepEqual(posters.map(item => readFileSync(item.mediaUrl)), ['1', '2', '3', '4', '5', '6', '7'].map(label => image(label).buffer));

@@ -1,0 +1,91 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { readOpcResult } from '../plugins/xmy-mask-native/columbus.mjs';
+
+const image = { type: 'image', url: 'https://cdn.example.invalid/photo.png' };
+const doc = { type: 'file', name: '介绍.pptx', url: 'https://cdn.example.invalid/intro.pptx' };
+const final = { message_id: 'one', role: 'assistant', status: 'completed', final_output: true };
+const done = ['done', { ok: true }];
+const parse = (...events) => readOpcResult(new Response(events.map(([name, data]) =>
+  `event: ${name}\ndata: ${JSON.stringify(data)}`).join('\n\n')).body);
+
+test('OPC agent text uses the completed response without echoing the streamed fragments', async () => {
+  const chunks = [['chunk', { delta: '周末' }], ['chunk', { content: '看湘江' }]];
+  assert.deepEqual(await parse(...chunks, done), { action: 'completed', reply: '周末看湘江' });
+  assert.deepEqual(await parse(...chunks, ['done', { ok: true, answer: '周末看湘江落日。' }]),
+    { action: 'completed', reply: '周末看湘江落日。' });
+  assert.deepEqual(await parse(...chunks, ['workflow_step', { ...final, content: '最终稿' }], done),
+    { action: 'completed', reply: '最终稿' });
+  assert.deepEqual(await parse(...chunks), { action: 'unavailable' });
+  assert.deepEqual(await parse(...chunks, ['done', { finished: true }]), { action: 'cancelled' });
+});
+
+test('OPC keeps files and images from the matching final workflow step and deduplicates media', async () => {
+  const content = JSON.stringify([{ content: '演示稿已生成', media: [doc, image, doc] }]);
+  const events = [
+    ['workflow_step', { ...final, content, media: [image, { type: 'file', url: 'file:///private' }] }],
+    ['workflow_step', { ...final, message_id: 'other', data_only: true, content: '内部信息' }],
+  ];
+  const media = { mediaUrls: [image.url], files: [{ name: doc.name, url: doc.url, mime: '' }] };
+  assert.deepEqual(await parse(...events, done), { action: 'completed', reply: '演示稿已生成', ...media });
+  assert.deepEqual(await parse(...events, ['final_summary', { message_id: 'one', content: '请查收' }], done),
+    { action: 'completed', reply: '请查收', ...media });
+  assert.deepEqual(await parse(...events, ['final_summary', { message_id: 'one', content: '请查收', media: [image] }], done),
+    { action: 'completed', reply: '请查收', ...media });
+});
+
+test('OPC agent final display messages support nested output, file-only replies and questions', async () => {
+  const completion = { ok: true, display_messages: [
+    { role: 'user', content: '输入' }, { data_only: true, content: '内部数据' },
+    { content: JSON.stringify([{ content: '结果', media: [image] }]) },
+  ], content_media: [{ content: '备用文本', attachments: [doc] }], usage: { answer: '元数据' } };
+  assert.deepEqual(await parse(['done', completion]), {
+    action: 'completed', reply: '结果', mediaUrls: [image.url], files: [{ name: doc.name, url: doc.url, mime: '' }],
+  });
+  assert.deepEqual(await parse(['done', { ok: true, media: [doc] }]),
+    { action: 'completed', files: [{ name: doc.name, url: doc.url, mime: '' }] });
+  assert.deepEqual(await parse(['chunk', { media: [image] }], ['done', { ok: true, content: '请查收' }]),
+    { action: 'completed', reply: '请查收', mediaUrls: [image.url] });
+  assert.deepEqual(await parse(['workflow_pending_input', { question: '出发地？' }], ['done', { ok: true, question: '出发地？' }]),
+    { action: 'needs_input', reply: '出发地？' });
+});
+
+test('OPC joins media split across summary deltas and done without copying internal data', async () => {
+  const events = [
+    ['final_summary', { message_id: 'one', content: '行程' }],
+    ['final_summary_chunk', { message_id: 'one', delta: '详情', media: [image] }],
+    ['final_summary_chunk', { message_id: 'one', media: [image] }],
+  ];
+  const output = { action: 'completed', reply: '行程详情', mediaUrls: [image.url] };
+  const files = [{ url: doc.url, name: doc.name, mime: '' }];
+  const meta = { media: [{ ...image, url: 'https://cdn.example.invalid/internal.png' }] };
+  assert.deepEqual(await parse(...events, ['done', { ok: true, media: [doc], answer: '内部', meta }]),
+    { ...output, files });
+  assert.deepEqual(await parse(...events, ['done', { ok: true, message_id: 'one', media: [image, doc], meta }]),
+    { ...output, files });
+  assert.deepEqual(await parse(...events, ['done', { ok: true, message_id: 'other', media: [doc] }]), output);
+  assert.deepEqual(await parse(...events, ['done', { ok: true, data_only: true, message_id: 'one', media: [doc] }]), output);
+});
+
+test('OPC falls back to the visible workflow text for the same attachment-only message', async () => {
+  const step = ['workflow_step', { ...final, content: '最终稿' }];
+  const summary = ['final_summary', { message_id: 'one', content: '', media: [image] }];
+  const output = { action: 'completed', mediaUrls: [image.url] };
+  assert.deepEqual(await parse(step, summary, done), { ...output, reply: '最终稿' });
+  for (const attrs of [{ message_id: 'other' }, { status: 'processing' }, { final_output: false }]) {
+    assert.deepEqual(await parse(['workflow_step', { ...step[1], ...attrs }], summary, done), output);
+  }
+});
+
+test('OPC hidden or unfinished results cannot leak via partial chunks or completion metadata', async () => {
+  const partial = ['chunk', { delta: '内部数据' }];
+  for (const event of [
+    ['workflow_step', { ...final, final_output: false, content: '中间节点' }],
+    ['final_summary', { message_id: 'one', data_only: true, content: '不可见' }],
+  ]) {
+    assert.deepEqual(await parse(partial, event, ['done', { ok: true, answer: '内部数据' }]), { action: 'empty' });
+  }
+  assert.deepEqual(await parse(['done', { ok: true, media: [
+    { ...image, url: 'data:image/png,invalid' }, { ...doc, url: 'https://user:pw@cdn.example.invalid/private' },
+  ] }]), { action: 'empty' });
+});

@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
-import { isAbsolute, join, relative } from 'node:path';
+import { extname, isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { columbusNotices, isTourProductSearch, readColumbusToken } from '../columbus.mjs';
+import { readColumbusToken } from '../columbus.mjs';
 import { trustedDelivery } from '../personal-data.mjs';
 import { nativeSessionWorkspace } from './managed-turn.mjs';
 import { createOfficialWechatOutput, readNativeProof } from './official-output.mjs';
-import { guardText, logException, ownedAttachment } from './output.mjs';
+import { guardText, logException, ownedAttachment, redactDiagnostic } from './output.mjs';
 
 const channel = 'openclaw-weixin';
 const prefix = 'agent:mask:' + channel + ':';
@@ -14,15 +14,40 @@ const nativeReplyId = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[
 const workspaceModes = new Set(['read-only', 'guarded', 'workspace']);
 const samePath = (a, b) => typeof a === 'string' && isAbsolute(a) && !relative(a, b);
 const cancel = { cancel: true };
-const posterDownloadConcurrency = 4;
-const posterExtensions = new Map([['image/jpeg', '.jpg'], ['image/png', '.png'], ['image/webp', '.webp'], ['image/gif', '.gif']]);
+const downloadConcurrency = 4;
+const imageExtensions = new Map([['image/jpeg', '.jpg'], ['image/png', '.png'], ['image/webp', '.webp'], ['image/gif', '.gif']]);
+const documentExtensions = new Map([
+  ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', '.docx'],
+  ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', '.xlsx'],
+  ['application/vnd.openxmlformats-officedocument.presentationml.presentation', '.pptx'],
+  ['application/msword', '.doc'], ['application/vnd.ms-excel', '.xls'], ['application/vnd.ms-powerpoint', '.ppt'],
+  ['application/pdf', '.pdf'], ['text/plain', '.txt'], ['text/markdown', '.md'], ['text/csv', '.csv'],
+  ['video/mp4', '.mp4'], ['audio/mpeg', '.mp3'], ['application/zip', '.zip'],
+]);
+
+function mediaExtension(item, contentType, buffer) {
+  const type = contentType?.split(';')[0].trim().toLowerCase();
+  // Expired links can serve login pages or JSON errors with HTTP 200 and a misleading file type.
+  if (!buffer?.length || /^(?:text\/html|application\/xhtml\+xml|(?:text|application)\/(?:[^;]+\+)?json)$/u.test(type)) return;
+  const start = Buffer.from(buffer.subarray(0, 512)).toString('utf8').trimStart();
+  if (/^<(?:!doctype\s+html|html|head|body|form)\b/iu.test(start) ||
+      /^\{\s*"(?:error|detail|code|message|status|ok)"\s*:/iu.test(start)) return;
+  if (item.image || imageExtensions.has(type)) return imageExtensions.get(type);
+  // Office downloads are sometimes served as opaque bytes or ZIP. Never use a remote filename as a path.
+  if (!type || type === 'application/octet-stream' || type === 'application/zip') {
+    const advertised = documentExtensions.get(item.mime?.split(';')[0].trim().toLowerCase());
+    const suffix = extname(item.name || '').toLowerCase();
+    return advertised ?? ([...documentExtensions.values()].includes(suffix) ? suffix : documentExtensions.get(type) ?? '.bin');
+  }
+  return documentExtensions.get(type) ?? '.bin';
+}
 
 function hasWorkspace(entry, workspace) {
   return samePath(entry?.spawnedCwd, workspace) && samePath(entry?.sessionRoot, workspace) &&
     workspaceModes.has(entry.permissionMode);
 }
 
-export function createOfficialWechatTurn({ stateDirectory, current, resolve, session, route, report, travelSearch, renderWechatText = text => text }) {
+export function createOfficialWechatTurn({ stateDirectory, current, resolve, session, route, report, opc, renderWechatText = text => text }) {
   const reminders = createOfficialWechatOutput({ stateDirectory, current, resolve, activeTurn: () => undefined, report });
   const approvedReplies = new Map();
 
@@ -44,133 +69,105 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     return session.getSessionEntryAsync({ agentId: 'mask', sessionKey, readConsistency: 'latest' });
   }
 
-  async function replyWithTravelProducts(event, context, owner, workspace) {
-    const { ctx: source } = event;
-    const query = source.RawBody ?? source.Body;
-    if (!travelSearch || event.sendPolicy !== 'allow' ||
-        event.suppressUserDelivery || !isTourProductSearch(query)) return;
-
-    const assertCurrent = () => {
-      context.abortSignal?.throwIfAborted();
-      context.turnAdoption?.assertCurrent();
-      pairedIdentity(owner.accountId, owner.fromUserId, owner.sessionKey);
+  async function deliverOpcResult(result, owner, context, assertCurrent, signal) {
+    const media = [
+      ...(result.mediaUrls ?? []).map(url => ({ url, image: true })),
+      ...(result.files ?? []),
+    ];
+    const mediaAvailable = media.length;
+    const text = result.reply?.replace(/^[\t ]*MEDIA:[^\n]*(?:\n|$)/gmu, '').trim();
+    const unavailable = {
+      delivery: 'unavailable', mediaAvailable, mediaSubmitted: 0,
+      reply: [text, mediaAvailable ? '附件无法从当前会话提交。' : '当前会话无法直接提交结果。'].filter(Boolean).join('\n\n'),
     };
-    await context.turnAdoption?.adopt();
-    assertCurrent();
-    await context.onReplyStart?.();
-    const company = travelSearch.companyFor(owner);
-    const catalog = await company.list();
-    const capability = catalog.capabilities.find(entry => entry.id === travelSearch.capabilityId && entry.delivery === 'wechat');
-    let result = { action: catalog.status === 'ok' ? 'denied' : catalog.status };
-    if (capability) {
-      const requestId = createHash('sha256').update(JSON.stringify([
-        owner.sessionKey, source.MessageSidFull ?? source.MessageSid ?? randomUUID(),
-      ])).digest('hex');
-      result = await company.dispatch(capability.id, query, requestId, { signal: context.abortSignal, assertCurrent });
+    if (!opc || !trustedDelivery(owner, context)) return unavailable;
+    let attempted = false;
+    let mediaSubmitted = 0;
+
+    function check() {
+      signal?.throwIfAborted();
+      assertCurrent();
     }
-    const { queuedFinal } = await deliverTravelProducts(result, owner, workspace, {
-      assertCurrent, signal: context.abortSignal, send: payload => context.dispatcher.sendFinalReply(payload),
-    });
-    context.recordProcessed(queuedFinal ? 'completed' : 'skipped', { reason: 'columbus-travel-search' });
-    return { handled: true, queuedFinal, counts: context.dispatcher.getQueuedCounts() };
-  }
 
-  async function deliverTravelProducts(result, owner, workspace, { assertCurrent, signal, send }) {
-    assertCurrent();
-    let text = result.reply?.replace(/^[\t ]*MEDIA:[^\n]*(?:\n|$)/gmu, '').trim();
-    const mediaUrls = result.mediaUrls ?? [];
-    if (!text && !mediaUrls.length) text = columbusNotices[result.action] ?? columbusNotices.unavailable;
-    let queuedFinal = text ? await send({ text }) : false;
-    let postersSubmitted = 0;
-
-    async function stagePoster(url) {
+    async function send(payload) {
+      check();
+      attempted = true;
       try {
-        const { buffer, contentType } = await travelSearch.readPoster({
-          url, maxBytes: 20 * 1024 * 1024, timeoutMs: 10_000, requireHttps: url.startsWith('https:'),
-          beforeRequest: assertCurrent, requestInit: { signal },
+        await context.delivery.send(payload);
+        return true;
+      } catch (error) {
+        if (!payload.mediaUrl) throw error;
+        check();
+        logException(report, 'opc-delivery', error);
+        return false;
+      }
+    }
+
+    async function stage(item) {
+      let phase = 'verify';
+      try {
+        check();
+        const url = new URL(item.url);
+        if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error('Invalid media URL');
+        phase = 'download';
+        const { buffer, contentType } = await opc.readMedia({
+          url: item.url, requireHttps: url.protocol === 'https:',
+          beforeRequest: check, requestInit: { signal },
         });
-        const extension = posterExtensions.get(contentType?.split(';')[0].toLowerCase());
-        if (!extension || !buffer?.length) throw new Error('Columbus poster is not a supported image');
-        assertCurrent();
-        nativeSessionWorkspace(current(), stateDirectory, owner.sessionKey);
-        const path = join(workspace, 'columbus-' + randomUUID() + extension);
+        phase = 'validate';
+        const extension = mediaExtension(item, contentType, buffer);
+        if (!extension) throw new Error('OPC media is empty or invalid');
+        check();
+        phase = 'save';
+        const workspace = nativeSessionWorkspace(current(context), stateDirectory, owner.sessionKey);
+        const path = join(workspace, 'opc-' + randomUUID() + extension);
         await writeFile(path, buffer, { flag: 'wx', mode: 0o600 });
         return path;
-      } catch (error) {
-        logException(report, 'columbus-poster', error);
+      } catch {
+        // A downloader error may include signed links in its message, stack, code or stderr.
+        logException(report, 'opc-media', 'OPC media failed during ' + phase);
       }
     }
 
-    let posterReadFailed = false;
-    let posterSendUnconfirmed = 0;
-    // Keep downloads moving while WeChat sends each original in provider order.
-    const stagedPosters = mediaUrls.map(() => Promise.withResolvers());
-    let nextPoster = 0;
-    let finished = false;
-    const downloads = Array.from({ length: Math.min(posterDownloadConcurrency, mediaUrls.length) }, async () => {
-      while (!finished && nextPoster < mediaUrls.length) {
-        const index = nextPoster++;
-        stagedPosters[index].resolve(await stagePoster(mediaUrls[index]));
-      }
-    });
     try {
-      for (const staged of stagedPosters) {
-        const mediaUrl = await staged.promise;
-        assertCurrent();
-        if (!mediaUrl) posterReadFailed = true;
-        else if (await send({ mediaUrl })) {
-          postersSubmitted += 1;
-          queuedFinal = true;
-        } else {
-          posterSendUnconfirmed += 1;
-        }
-      }
-    } finally {
-      finished = true;
-      await Promise.all(downloads);
-    }
-    const notices = [
-      posterReadFailed ? '有海报暂时无法读取，可以稍后再试。' : '',
-      posterSendUnconfirmed ? '有 ' + posterSendUnconfirmed + ' 张海报的微信发送未能确认。' : '',
-    ].filter(Boolean).join('\n');
-    if (notices && await send({ text: notices })) queuedFinal = true;
-    return { queuedFinal, postersSubmitted };
-  }
-
-  async function deliverToolTravelProducts(result, owner, context, assertCurrent, signal) {
-    const postersAvailable = result.mediaUrls?.length ?? 0;
-    const unavailable = {
-      delivery: 'unavailable', postersAvailable, postersSubmitted: 0,
-      reply: [result.reply, postersAvailable ? '海报无法从当前会话提交。' : '当前会话无法直接提交查询结果。'].filter(Boolean).join('\n\n'),
-    };
-    if (!travelSearch || !trustedDelivery(owner, context)) return unavailable;
-    let attempted = false;
-    try {
-      assertCurrent();
+      check();
       const workspace = nativeSessionWorkspace(current(context), stateDirectory, owner.sessionKey);
       if (!hasWorkspace(await sessionEntry(owner.sessionKey), workspace)) return unavailable;
-      const { queuedFinal, postersSubmitted } = await deliverTravelProducts(result, owner, workspace, {
-        assertCurrent, signal,
-        async send(payload) {
-          signal?.throwIfAborted();
-          attempted = true;
-          try {
-            await context.delivery.send(payload);
-            return true;
-          } catch (error) {
-            if (!payload.mediaUrl) throw error;
-            assertCurrent();
-            signal?.throwIfAborted();
-            logException(report, 'columbus-tool-delivery', error);
-            return false;
-          }
-        },
+      if (text) await send({ text });
+      let unreadable = 0;
+      let unconfirmed = 0;
+      // Keep downloads moving while WeChat sends each original in provider order.
+      const staged = media.map(() => Promise.withResolvers());
+      let next = 0;
+      let finished = false;
+      const downloads = Array.from({ length: Math.min(downloadConcurrency, media.length) }, async () => {
+        while (!finished && next < media.length) {
+          const index = next++;
+          staged[index].resolve(await stage(media[index]));
+        }
       });
-      return queuedFinal ? { delivery: 'submitted', postersAvailable, postersSubmitted } : unavailable;
+      try {
+        for (const entry of staged) {
+          const mediaUrl = await entry.promise;
+          check();
+          if (!mediaUrl) unreadable++;
+          else if (await send({ mediaUrl })) mediaSubmitted++;
+          else unconfirmed++;
+        }
+      } finally {
+        finished = true;
+        await Promise.all(downloads);
+      }
+      const notices = [
+        unreadable ? '有 ' + unreadable + ' 个附件暂时无法读取，可以稍后再试。' : '',
+        unconfirmed ? '有 ' + unconfirmed + ' 个附件的微信发送未能确认。' : '',
+      ].filter(Boolean).join('\n');
+      if (notices) await send({ text: notices });
+      return attempted ? { delivery: 'submitted', mediaAvailable, mediaSubmitted } : unavailable;
     } catch (error) {
-      logException(report, 'columbus-tool-delivery', error);
+      logException(report, 'opc-delivery', error);
       if (!attempted) return unavailable;
-      return { delivery: 'unconfirmed', reply: '已尝试把查询结果发到当前微信，暂时无法确认收件。' };
+      return { delivery: 'unconfirmed', mediaAvailable, mediaSubmitted, reply: '已尝试把结果发到当前微信，暂时无法确认收件。' };
     }
   }
 
@@ -185,7 +182,7 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
       return stop();
     }
     try {
-      const owner = pairedIdentity(source.AccountId, source.From, key, context.cfg);
+      pairedIdentity(source.AccountId, source.From, key, context.cfg);
       const entry = await sessionEntry(key);
       if (!entry?.sessionId) throw new Error('Missing native WeChat session');
       const workspace = nativeSessionWorkspace(context.cfg, stateDirectory, key, true);
@@ -203,7 +200,7 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
         });
         if (!hasWorkspace(updated, workspace)) throw new Error('Native WeChat workspace was not saved');
       }
-      return await replyWithTravelProducts(event, context, owner, workspace);
+      // Let OpenClaw hand the original turn to Mask for intent and capability selection.
     } catch (error) {
       logException(report, 'stock-native-admission', error);
       return stop();
@@ -277,8 +274,11 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
       }
       const proof = readNativeProof(stateDirectory, identity);
       const secrets = [config.gateway?.auth?.token, process.env.XMY_MASK_COMPANY_SERVICE_KEY,
-        travelSearch && readColumbusToken(stateDirectory), proof.token, proof.contextToken];
-      const safe = guardText(event.content, report, 'stock-native-send', secrets.filter(value => typeof value === 'string'));
+        opc && readColumbusToken(stateDirectory), opc?.currentToken?.(), proof.token, proof.contextToken]
+        .filter(value => typeof value === 'string' && value);
+      const safe = guardText(event.content, row => report?.({
+        ...row, diagnostic: redactDiagnostic(row.diagnostic, secrets),
+      }), 'stock-native-send', secrets);
       // Queued replies use the core delivery hook before Tencent calls this again
       // without a session key. Carry only the exact, rendered reply to its paired peer.
       if (preparedByCore && !directReply) {
@@ -305,5 +305,5 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     }
   }
 
-  return { reply, memoryOwner, deliverToolTravelProducts, normalizeReplyMedia, sending, sent: reminders.sent };
+  return { reply, memoryOwner, deliverOpcResult, normalizeReplyMedia, sending, sent: reminders.sent };
 }

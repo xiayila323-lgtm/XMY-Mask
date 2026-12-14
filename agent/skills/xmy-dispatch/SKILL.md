@@ -3,4 +3,6 @@ name: xmy-dispatch
 description: 调度享梦游专业业务能力并根据权限处理专业交付。普通办公和公开常识直接处理。
 ---
 
-当任务需要享梦游的内部数据、专业工具或正式业务交付时，调用 `xmy_mask_dispatch`，传入与当前任务相关的必要需求。返回 `completed` 时报告授权结果。返回 `miniapp` 时提供已保存的任务编号。返回 `denied` 或 `degraded` 时说明实际状态。返回 `openclaw` 时用当前会话的通用能力继续。
+先调用 `xmy_mask_capabilities`，根据用户意图与当前目录选择数字人或业务能力。将返回的 id 填入 `xmy_mask_dispatch` 的 `capabilityId`，将本轮原话填入 `query`。不要猜测 ID 或复用历史名单。
+
+`delivery: submitted` 表示原微信已提交，返回 `NO_REPLY` 避免重复发送。其余结果按回执转达，`handoff` 提供已保存的任务编号。交付未确认或失败时说明状态，不自动重发。

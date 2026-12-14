@@ -5,22 +5,16 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createCompanyClient } from '../plugins/xmy-mask-native/company.mjs';
 import * as columbusRuntime from '../plugins/xmy-mask-native/columbus.mjs';
+import { createOpcClient } from '../plugins/xmy-mask-native/opc.mjs';
 
-const capabilityId = 'columbus.travel-products';
+const tours = { id: 'app_fixture_tours', name: '哥伦布', is_virtual_human: true };
+const capabilityId = 'opc/' + tours.id;
 const wechatOwner = { accountId: 'bot', fromUserId: 'wechat-owner', sessionKey: 'agent:mask:wx:bot:direct:wechat-owner' };
 const columbus = {
   origin: 'https://opc.example.invalid', companyId: 'example-company',
 };
 const prompt = '帮我找个长沙出发的云南亲子团，人均 5000 左右';
 const poster = 'https://cdn.example.invalid/yunnan.png';
-
-test('office work and public advice about tour prices stay with the normal agent', () => {
-  for (const query of [
-    '我准备写一份旅游团报价对比表，帮我列出表头',
-    '请问跟团游的报价包含哪些费用，注意事项是什么？',
-  ]) assert.equal(columbusRuntime.isTourProductSearch(query), false, query);
-  assert.equal(columbusRuntime.isTourProductSearch(prompt), true);
-});
 
 test('Columbus reads a rotated Gateway dotenv token even when the running process inherited the old token', () => {
   const state = mkdtempSync(join(tmpdir(), 'columbus-token-'));
@@ -75,15 +69,19 @@ function stream(events) {
 
 function company(responses, input = {}) {
   const calls = [];
-  const client = createCompanyClient({
-    wechatOwner, columbus, columbusCredential: 'opc-fixture', ...input,
-    fetchImpl: async (url, request) => {
-      calls.push({ url, ...request, headers: new Headers(request.headers), body: JSON.parse(request.body) });
-      assert.ok(responses.length, 'Unexpected downstream call');
-      const next = responses.shift();
-      return next instanceof Response ? next : Response.json(next);
-    },
-  });
+  const fetchImpl = async (url, request) => {
+    const method = request.method ?? 'GET';
+    const body = request.body === undefined ? undefined : JSON.parse(request.body);
+    calls.push({ url, ...request, method, headers: new Headers(request.headers), body });
+    if (method === 'GET' && url === columbus.origin + '/api/v1/studio/apps') {
+      return Response.json([tours]);
+    }
+    assert.ok(responses.length, 'Unexpected downstream call');
+    const next = responses.shift();
+    return next instanceof Response ? next : Response.json(next);
+  };
+  const opc = createOpcClient(columbus, () => 'opc-fixture', fetchImpl);
+  const client = createCompanyClient({ wechatOwner, opc, fetchImpl, ...input });
   return { calls, client };
 }
 
@@ -92,10 +90,16 @@ test('a paired WeChat connection gets the Columbus capability without a company 
   const result = await client.list();
   assert.equal(result.status, 'ok');
   assert.equal(result.capabilities[0].id, capabilityId);
+  assert.equal(result.capabilities[0].name, tours.name);
   assert.equal(result.capabilities[0].delivery, 'wechat');
-  assert.equal(calls.length, 0);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'GET');
+  assert.equal(calls[0].url, columbus.origin + '/api/v1/studio/apps');
+  assert.equal(calls[0].headers.get('x-opc-company-id'), columbus.companyId);
+  assert.equal(calls[0].headers.get('authorization'), 'Bearer opc-fixture');
   const absent = company([], { wechatOwner: undefined });
   assert.deepEqual((await absent.client.list()).capabilities, []);
+  assert.equal(absent.calls.length, 0);
 });
 
 test('authorized Columbus dispatch sends the original text and merges only final text and final image media', async () => {
@@ -117,13 +121,16 @@ test('authorized Columbus dispatch sends the original text and merges only final
   assert.deepEqual(await client.dispatch(capabilityId, original, 'turn-1'), {
     action: 'completed', reply: content + '\n\n儿童价格以库存为准。', mediaUrls: [poster],
   });
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].url, 'https://opc.example.invalid/api/v1/studio/chat/stream');
-  assert.equal(calls[0].redirect, 'error');
-  assert.equal(calls[0].headers.get('accept'), 'text/event-stream');
-  assert.equal(calls[0].headers.get('x-opc-company-id'), columbus.companyId);
-  assert.equal(calls[0].headers.get('authorization'), 'Bearer opc-fixture');
-  assert.deepEqual(calls[0].body, { app_id: 'app_4b778a057b8044039bed93fb', message: original });
+  assert.equal(calls.length, 2);
+  const [catalog, chat] = calls;
+  assert.equal(catalog.url, columbus.origin + '/api/v1/studio/apps');
+  assert.equal(chat.method, 'POST');
+  assert.equal(chat.url, columbus.origin + '/api/v1/studio/chat/stream');
+  assert.equal(chat.redirect, 'error');
+  assert.equal(chat.headers.get('accept'), 'text/event-stream');
+  assert.equal(chat.headers.get('x-opc-company-id'), columbus.companyId);
+  assert.equal(chat.headers.get('authorization'), 'Bearer opc-fixture');
+  assert.deepEqual(chat.body, { app_id: tours.id, message: original });
 });
 
 test('Columbus uses the completed marked workflow output when the stream omits a final summary', async () => {
@@ -201,8 +208,8 @@ test('another paired WeChat connection can use the same configured Columbus capa
   assert.deepEqual(await other.client.dispatch(capabilityId, prompt, 'turn-5'), {
     action: 'completed', reply: '云南亲子团，4980 元。',
   });
-  assert.equal(other.calls.length, 1);
-  assert.equal(other.calls[0].body.message, prompt);
+  assert.equal(other.calls.length, 2);
+  assert.deepEqual(other.calls[1].body, { app_id: tours.id, message: prompt });
 });
 
 test('Columbus reports an OPC credential failure independently of WeChat pairing', async () => {

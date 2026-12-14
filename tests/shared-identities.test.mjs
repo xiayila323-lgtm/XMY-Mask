@@ -5,7 +5,6 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import maskPlugin from '../plugins/xmy-mask-native/index.mjs';
-import { isTourProductSearch } from '../plugins/xmy-mask-native/columbus.mjs';
 import { nativeSessionWorkspace } from '../plugins/xmy-mask-native/weixin/managed-turn.mjs';
 import { createSharedWechatResolver, sharedWechatManagesAccount } from '../plugins/xmy-mask-native/weixin/shared-identities.mjs';
 
@@ -168,7 +167,7 @@ test('the shared plugin preserves other agents and the separate legacy Mask bind
   assert.equal(factory.create({ ...context, messageChannel: 'webchat' }), null);
 });
 
-test('a native WeChat session sees Columbus without an account pin or a business binding', async t => {
+test('a paired WeChat session can discover and dispatch OPC employees without a business binding', async t => {
   const { cfg, stateDirectory } = setup(t, { managedAccountIds: [a.accountId, b.accountId] });
   const routingSdkPath = join(stateDirectory, 'routing.cjs');
   writeFileSync(routingSdkPath, [
@@ -189,7 +188,38 @@ test('a native WeChat session sees Columbus without an account pin or a business
     officialTransport: true, publicWorkspace, routingSdkPath,
     columbus: { origin: 'https://opc.example.invalid', companyId: 'example-company' },
   });
-  const workspace = nativeSessionWorkspace(cfg, stateDirectory, key(b), true);
+  writeFileSync(join(stateDirectory, '.env'), 'XMY_MASK_OPC_TOKEN=fixture-token\n');
+  const entry = { sessionId: 'session-b' };
+  const apps = [
+    { id: 'app_tours', name: '旅行助手', mode: 'workflow', is_virtual_human: true, description: '查询可订旅游产品' },
+    { id: 'app_copy', name: '旅行助手', mode: 'agent', is_virtual_human: true, description: '撰写旅行文案', prompt: 'private-instructions' },
+    { id: 'app_internal', name: '内部工作流', mode: 'workflow', is_virtual_human: false },
+  ];
+  const requests = [];
+  const calls = [];
+  const followUp = '这两个地方能放在同一个团里吗？';
+  const resultText = '三亚和万宁五日同游。';
+  const sources = ['https://poster.example.invalid/a.png', 'https://poster.example.invalid/b.png', 'https://poster.example.invalid/c.png'];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const { origin, pathname } = new URL(url);
+    requests.push(pathname);
+    assert.equal(origin, pluginConfig.columbus.origin);
+    const headers = new Headers(init.headers);
+    assert.equal(headers.get('authorization'), 'Bearer fixture-token');
+    assert.equal(headers.get('X-OPC-Company-ID'), pluginConfig.columbus.companyId);
+    if (pathname === '/api/v1/studio/apps') {
+      assert.equal(init.method ?? 'GET', 'GET');
+      return Response.json(apps);
+    }
+    assert.equal(pathname, '/api/v1/studio/chat/stream');
+    assert.equal(init.method, 'POST');
+    const body = JSON.parse(init.body);
+    calls.push(body);
+    const content = body.app_id === apps[1].id ? { content: '晚风吹过湘江。' } :
+      body.message === followUp ? { content: resultText, media: sources.map(url => ({ type: 'image', url })) } : undefined;
+    const summary = content ? 'event: final_summary\ndata: ' + JSON.stringify({ message_id: 'final', ...content }) + '\n\n' : '';
+    return new Response(summary + 'event: done\ndata: {"ok":true}\n\n', { headers: { 'content-type': 'text/event-stream' } });
+  });
   const delivery = [];
   const hooks = new Map();
   let rejectedPoster;
@@ -200,7 +230,11 @@ test('a native WeChat session sees Columbus without an account pin or a business
       state: { resolveStateDir: () => stateDirectory },
       agent: { session: {
         async getSessionEntryAsync({ sessionKey }) {
-          if (sessionKey === key(b)) return { spawnedCwd: workspace, sessionRoot: workspace, permissionMode: 'workspace' };
+          if (sessionKey === key(b)) return entry;
+        },
+        async prepareSessionEntryPatch({ sessionKey, prepare }) {
+          assert.equal(sessionKey, key(b));
+          return Object.assign(entry, await prepare(entry, { existingEntry: entry }));
         },
       } },
       channel: { media: {
@@ -221,45 +255,76 @@ test('a native WeChat session sees Columbus without an account pin or a business
       delivery.push(payload);
     } },
   };
-  const calls = [];
-  const followUp = '这两个地方能放在同一个团里吗？';
-  const resultText = '三亚和万宁五日同游。';
-  const sources = ['https://poster.example.invalid/a.png', 'https://poster.example.invalid/b.png', 'https://poster.example.invalid/c.png'];
-  t.mock.method(globalThis, 'fetch', async (url, init) => {
-    const body = JSON.parse(init.body);
-    calls.push(body);
-    const summary = body.message === followUp ? 'event: final_summary\ndata: ' + JSON.stringify({
-      message_id: 'final', content: resultText, media: sources.map(url => ({ type: 'image', url })),
-    }) + '\n\n' : '';
-    return new Response(summary + 'event: done\ndata: {"ok":true}\n\n', { headers: { 'content-type': 'text/event-stream' } });
-  });
+  // The native hook prepares the owner workspace. The model decides whether to call a tool.
+  const query = '我想要陕西的旅游海报产品';
+  for (const Body of ['请整理会议纪要', '云南有哪些地方适合亲子玩？', query]) {
+    const ctx = {
+      AccountId: b.accountId, From: b.fromUserId, To: b.fromUserId, OriginatingTo: b.fromUserId,
+      OriginatingChannel: channelId, Provider: channelId, ChatType: 'direct', SessionKey: key(b), Body,
+    };
+    assert.equal(await hooks.get('reply_dispatch').handler({ ctx, sendPolicy: 'allow' }, { cfg }), undefined);
+  }
+  const workspace = nativeSessionWorkspace(cfg, stateDirectory, key(b));
+  assert.equal(entry.spawnedCwd, workspace);
+  assert.equal(entry.sessionRoot, workspace);
   const tools = factory.create(context);
   const catalog = tools.find(tool => tool.name === 'xmy_mask_capabilities');
   assert.ok(catalog);
   const dispatch = tools.find(tool => tool.name === 'xmy_mask_dispatch');
   assert.ok(dispatch);
-  assert.deepEqual(JSON.parse((await catalog.execute()).content[0].text).capabilities.map(capability => capability.id), ['columbus.travel-products']);
+  assert.deepEqual(requests, []);
+  const promptHook = hooks.get('before_prompt_build');
+  const promptContext = { agentId: 'mask', channel: channelId, sessionKey: key(b) };
+  assert.equal(await promptHook.handler({}, { ...promptContext, agentId: 'main' }), undefined);
+  assert.equal(await promptHook.handler({}, { ...promptContext, sessionKey: 'agent:mask:dashboard:private' }), undefined);
+  assert.deepEqual(requests, []);
+  const contextData = await promptHook.handler({ prompt: '帮我写一句湘江散步的文案' }, promptContext);
+  assert.match(contextData.prependContext, /opc\/app_copy/u);
+  assert.match(contextData.prependContext, /撰写旅行文案/u);
+  assert.match(contextData.prependContext, /查询可订旅游产品/u);
+  assert.doesNotMatch(contextData.prependContext, /app_internal|private-instructions|fixture-token/u);
+  assert.match(contextData.appendSystemContext, /xmy_mask_capabilities/u);
+  assert.match(contextData.appendSystemContext, /xmy_mask_dispatch/u);
+  assert.doesNotMatch(contextData.appendSystemContext, /columbus\.travel-products|app_[a-z0-9]+/iu);
+  assert.deepEqual(requests, ['/api/v1/studio/apps']);
+  const catalogText = (await catalog.execute()).content[0].text;
+  assert.doesNotMatch(catalogText, /private-instructions|fixture-token/u);
+  const capabilities = JSON.parse(catalogText).capabilities;
+  assert.deepEqual(requests, ['/api/v1/studio/apps']);
+  assert.deepEqual(capabilities.map(capability => capability.id).sort(), ['opc/app_copy', 'opc/app_tours']);
+  for (const app of apps.filter(item => item.is_virtual_human)) {
+    const capability = capabilities.find(item => item.id === 'opc/' + app.id);
+    assert.ok(capability.name.includes(app.name));
+    assert.ok(capability.description.includes(app.description));
+  }
   assert.equal(factory.create({ ...context, messageChannel: 'webchat' }), null);
 
-  const capabilityId = 'columbus.travel-products';
-  const query = '我想要陕西的旅游海报产品';
+  const capabilityId = 'opc/app_tours';
   assert.deepEqual(dispatch.parameters.required, ['query']);
   assert.deepEqual(dispatch.parameters.properties.capability_id, dispatch.parameters.properties.capabilityId);
   const execute = async args => JSON.parse((await dispatch.execute('test-dispatch', args)).content[0].text);
   for (const args of [{ capability_id: capabilityId, query }, { capabilityId, query }]) {
     const result = await execute(args);
     assert.equal(result.action, 'empty');
-    assert.match(result.reply, /无法确认.*匹配产品/u);
+    assert.match(result.reply, /无法确认查询结果/u);
   }
-  assert.deepEqual(calls.map(call => call.message), [query, query]);
+  assert.deepEqual(calls, Array(2).fill({ app_id: apps[0].id, message: query }));
   assert.equal((await execute({ query })).action, 'invalid_arguments');
   assert.equal((await execute({ capabilityId, capability_id: 'other', query })).action, 'invalid_arguments');
+  for (const id of ['opc/app_internal', 'opc/app_missing']) {
+    assert.equal((await execute({ capabilityId: id, query })).action, 'denied');
+  }
   assert.equal(calls.length, 2);
 
-  assert.equal(isTourProductSearch(followUp), false);
+  const copy = '帮我写一句湘江散步的文案。';
+  assert.equal((await execute({ capabilityId: 'opc/app_copy', query: copy })).delivery, 'submitted');
+  assert.deepEqual(calls.at(-1), { app_id: apps[1].id, message: copy });
+  assert.deepEqual(delivery, [{ text: '晚风吹过湘江。' }]);
+  delivery.length = 0;
   const result = await execute({ capabilityId, query: followUp });
   assert.equal(result.delivery, 'submitted');
-  assert.equal(result.postersSubmitted, 3);
+  assert.equal(result.mediaAvailable, 3);
+  assert.equal(result.mediaSubmitted, 3);
   assert.equal('mediaUrls' in result, false);
   assert.deepEqual(delivery[0], { text: resultText });
   const posters = delivery.slice(1);
@@ -272,15 +337,11 @@ test('a native WeChat session sees Columbus without an account pin or a business
   rejectedPoster = sources[1];
   const partial = await execute({ capabilityId, query: followUp });
   assert.equal(partial.delivery, 'submitted');
-  assert.equal(partial.postersSubmitted, 2);
+  assert.equal(partial.mediaAvailable, 3);
+  assert.equal(partial.mediaSubmitted, 2);
   assert.deepEqual(delivery.filter(item => item.mediaUrl).map(item => readFileSync(item.mediaUrl, 'utf8')), [sources[0], sources[2]]);
-  assert.match(delivery.at(-1).text, /1 张海报.*发送/u);
+  assert.match(delivery.at(-1).text, /1 个附件.*发送/u);
 
-  const promptHook = hooks.get('before_prompt_build');
-  const promptContext = { agentId: 'mask', channel: channelId, sessionKey: key(b) };
-  assert.match(promptHook.handler({}, promptContext).appendSystemContext, /columbus\.travel-products/u);
-  assert.equal(promptHook.handler({}, { ...promptContext, agentId: 'main' }), undefined);
-  assert.equal(promptHook.handler({}, { ...promptContext, sessionKey: 'agent:mask:dashboard:private' }), undefined);
 });
 
 test('an invalid snapshot cannot reserve historical ownership of an unused session', t => {
