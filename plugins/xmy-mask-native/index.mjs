@@ -2,6 +2,7 @@ import { createRequire } from 'node:module';
 import { isAbsolute, join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
+import { registerWechatBind } from './weixin/qr-bind.mjs';
 import { createColumbusPosterLookup, readColumbusToken } from './columbus.mjs';
 import { createOpcClient, isOpcCapability, opcNotices } from './opc.mjs';
 import { createCompanyClient } from './company.mjs';
@@ -137,7 +138,8 @@ function registerShared(api, config) {
   if (scoped && !isAbsolute(config.publicWorkspace ?? '')) {
     throw new Error('Scoped Mask requires a public workspace');
   }
-  const { buildAgentSessionKey, resolveAgentRoute } = require(config.routingSdkPath);
+  const sdk = require(config.routingSdkPath);
+  const { buildAgentSessionKey, resolveAgentRoute } = sdk;
   const resolve = createSharedWechatResolver({ buildAgentSessionKey, resolveAgentRoute, stateDirectory });
   const current = context => context?.getRuntimeConfig?.() ?? api.runtime.config?.current?.() ?? api.config;
 
@@ -156,6 +158,7 @@ function registerShared(api, config) {
     const posterLookup = createColumbusPosterLookup(config.columbus?.posterDns);
     const stockPackage = api.config.plugins?.load?.paths?.find(path =>
       path.endsWith('openclaw-weixin') && path.includes('@tencent-weixin'));
+    registerWechatBind(api, { sdk, stateDirectory, stockPackage, routingSdkPath: config.routingSdkPath, current });
     let markdownModule;
     stock = createOfficialWechatTurn({
       stateDirectory, current, resolve,

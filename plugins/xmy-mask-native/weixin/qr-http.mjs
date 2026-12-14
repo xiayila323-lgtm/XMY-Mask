@@ -1,0 +1,123 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+
+export const bindPath = '/api/mask/wechat/bind';
+const route = /^\/api\/mask\/wechat\/bind(?:\/([a-f0-9-]{36})(\/verify)?)?$/u;
+
+async function input(req) {
+  let text = '';
+  req.setEncoding('utf8');
+  for await (const chunk of req) {
+    if (text.length + chunk.length > 256) throw Error('Invalid request');
+    text += chunk;
+  }
+  const data = text.trim() ? JSON.parse(text) : {};
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw Error('Invalid request');
+  return data;
+}
+
+// Keep the authenticated request alive through confirmation and channels.start.
+// No detached task borrows an operator's authority after the response ends.
+export function createWechatBindHandler({ scope, start, connect, ttlMs = 300_000 }) {
+  const tickets = new Map();
+  return async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    function json(status, body) {
+      if (!res.writableEnded && !res.destroyed) {
+        res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(body));
+      }
+      return true;
+    }
+    const auth = scope();
+    if (!auth?.gatewayMethodDispatchAllowed || !auth.client?.connect?.scopes?.includes('operator.admin')) {
+      return json(403, { error: 'forbidden' });
+    }
+    const owner = auth.client.authenticatedUserProfile?.profileId;
+    const match = route.exec(req.url);
+    const missing = () => json(404, { error: 'not_found' });
+    if (!match) return missing();
+    const [, lookup, verification] = match;
+    const method = lookup && !verification ? 'GET' : 'POST';
+    if (req.method !== method) {
+      res.setHeader('Allow', method);
+      return json(405, { error: 'method_not_allowed' });
+    }
+    let body;
+    try { body = await input(req); } catch { return json(400, { error: 'invalid_request' }); }
+    await auth.revalidate?.();
+    if (lookup) {
+      const ticket = tickets.get(lookup);
+      if (!ticket || ticket.owner !== owner || req.headers['x-mask-bind-key'] !== ticket.key) return missing();
+      if (!verification) return json(200, ticket.view);
+      if (typeof body.code !== 'string' || !/^\d+$/u.test(body.code) || Object.keys(body).length !== 1) {
+        return json(400, { error: 'invalid_code' });
+      }
+      if (ticket.view.status !== 'verify_required') return json(409, { error: 'not_waiting_for_code' });
+      try { ticket.verify(body.code); } catch { return json(409, { error: 'code_not_accepted' }); }
+      return json(202, ticket.view);
+    }
+    if (Object.keys(body).length) return json(400, { error: 'invalid_request' });
+    const id = randomUUID();
+    const controller = new AbortController();
+    const deadline = AbortSignal.timeout(ttlMs);
+    const signal = AbortSignal.any([controller.signal, deadline, ...(auth.signal ? [auth.signal] : [])]);
+    const cancel = () => controller.abort();
+    res.once('close', cancel);
+    const view = { id, status: 'waiting' };
+    const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+    // Some native admin clients share a profile. The URL alone cannot be
+    // used to observe another login or submit a PIN on its behalf.
+    const ticket = { owner, view, key: randomBytes(24).toString('base64url') };
+    const assertCurrent = async () => {
+      signal.throwIfAborted();
+      await auth.revalidate?.();
+      if (auth.hasCurrentClientAuthority?.() === false || res.destroyed || res.writableEnded) throw Error('Disconnected');
+      signal.throwIfAborted();
+    };
+    function emit(status) {
+      view.status = status;
+      if (res.headersSent && !res.destroyed && !res.writableEnded) {
+        res.write('event: status\ndata: ' + JSON.stringify(view) + '\n\n');
+      }
+    }
+    let heartbeat;
+    try {
+      const login = await start({ signal, onVerify: () => emit('verify_required') });
+      // Cancellation may race the authority check before awaiting the result.
+      login.result.catch(() => {});
+      await assertCurrent();
+      ticket.verify = code => {
+        signal.throwIfAborted();
+        login.verify(code);
+        emit('waiting');
+      };
+      tickets.set(id, ticket);
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'X-Accel-Buffering': 'no' });
+      res.write('event: qr\ndata: ' + JSON.stringify({ ...view, expiresAt, bindKey: ticket.key, qrContent: login.qrContent }) + '\n\n');
+      heartbeat = setInterval(() => res.write(': waiting\n\n'), 15_000).unref();
+      const result = await login.result;
+      delete ticket.verify;
+      await assertCurrent();
+      if (result.alreadyConnected) emit('already_bound');
+      else if (result.expired) emit('expired');
+      else if (!result.connected) emit('failed');
+      else {
+        emit('connecting');
+        const status = await connect(result, assertCurrent);
+        emit(status);
+      }
+    } catch {
+      if (!res.headersSent) return json(503, { error: 'binding_unavailable' });
+      emit(deadline.aborted ? 'expired' : controller.signal.aborted ? 'cancelled' : 'failed');
+    } finally {
+      clearInterval(heartbeat);
+      res.removeListener('close', cancel);
+      cancel();
+      delete ticket.verify;
+      if (tickets.has(id)) setTimeout(() => tickets.delete(id), ttlMs).unref();
+      if (!res.writableEnded && !res.destroyed) res.end();
+    }
+    return true;
+  };
+}

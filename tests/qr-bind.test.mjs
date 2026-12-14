@@ -1,0 +1,209 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { createMaskConnector, registerWechatBind } from '../plugins/xmy-mask-native/weixin/qr-bind.mjs';
+import { createOfficialWechatTurn } from '../plugins/xmy-mask-native/weixin/official-turn.mjs';
+import { nativeSessionWorkspace } from '../plugins/xmy-mask-native/weixin/managed-turn.mjs';
+
+const channel = 'openclaw-weixin';
+const localSdk = {
+  normalizeOptionalAccountId: raw => raw.replace(/[@.]/gu, '-'),
+  buildAgentSessionKey: ({ agentId, accountId, peer }) =>
+    ['agent', agentId, channel, accountId, 'direct', peer?.id].join(':'),
+  resolveAgentRoute({ cfg, accountId, peer }) {
+    const row = cfg.bindings.find(({ match }) => match.channel === channel &&
+      [accountId, '*'].includes(match.accountId) && (!match.peer || match.peer.id === peer?.id));
+    const agentId = row?.agentId ?? 'main';
+    return { agentId, sessionKey: localSdk.buildAgentSessionKey({ agentId, accountId, peer }) };
+  },
+};
+
+function files(root) {
+  mkdirSync(join(root, 'accounts'), { recursive: true });
+  const index = join(root, 'accounts.json');
+  const file = id => join(root, 'accounts', id + '.json');
+  const read = path => existsSync(path) && JSON.parse(readFileSync(path, 'utf8'));
+  return {
+    listIndexedWeixinAccountIds: () => read(index) || [],
+    loadWeixinAccount: id => read(file(id)),
+    saveWeixinAccount: (id, data) => writeFileSync(file(id), JSON.stringify(data)),
+    registerWeixinAccountId: id => writeFileSync(index, JSON.stringify([...(read(index) || []), id])),
+  };
+}
+
+const login = who => ({ connected: true, accountId: who + '@im.bot', userId: who + '@im.wechat', botToken: 'fixture-' + who });
+const check = async () => {};
+
+async function fixture(t) {
+  const temp = realpathSync(tmpdir());
+  const stateDirectory = realpathSync(mkdtempSync(join(temp, 'mask-bind-')));
+  const root = join(stateDirectory, channel);
+  let sdk = localSdk, accounts;
+  const before = process.env.OPENCLAW_STATE_DIR;
+  t.after(() => {
+    if (before === undefined) delete process.env.OPENCLAW_STATE_DIR;
+    else process.env.OPENCLAW_STATE_DIR = before;
+    if (dirname(stateDirectory) === temp) rmSync(stateDirectory, { recursive: true, force: true });
+  });
+  // Optional local compatibility run. Never write credentials to the live installation.
+  if (process.env.XMY_QR_ROUTING_SDK && process.env.XMY_QR_TENCENT_DIST) {
+    process.env.OPENCLAW_STATE_DIR = stateDirectory;
+    const dist = process.env.XMY_QR_TENCENT_DIST;
+    sdk = await import(pathToFileURL(process.env.XMY_QR_ROUTING_SDK));
+    const storage = await import(pathToFileURL(join(dist, 'src/storage/state-dir.js')));
+    assert.equal(storage.resolveStateDir(), stateDirectory);
+    accounts = await import(pathToFileURL(join(dist, 'src/auth/accounts.js')));
+  } else accounts = files(root);
+  const publicWorkspace = join(stateDirectory, 'shared');
+  mkdirSync(publicWorkspace);
+  writeFileSync(join(publicWorkspace, 'IDENTITY.md'), 'Mask');
+  const settings = { officialTransport: true, publicWorkspace, managedAccountIds: ['old-im-bot'] };
+  let cfg = {
+    gateway: { bind: 'loopback' }, session: { dmScope: 'per-account-channel-peer' },
+    agents: { ownership: 'explicit', defaults: { systemAgent: { agentId: 'main' } },
+      entries: { main: {}, mask: { memory: { search: { rememberAcrossConversations: false } } } } },
+    plugins: { entries: { 'xmy-mask-native': { config: settings } } },
+    bindings: [{ agentId: 'mask', match: { channel, accountId: 'old-im-bot', peer: { kind: 'direct', id: 'old@im.wechat' } } }],
+  };
+  const current = () => cfg;
+  const started = [], mutations = [], online = new Set();
+  for (const name of ['old', 'other']) {
+    const id = name + '-im-bot';
+    accounts.saveWeixinAccount(id, { userId: login(name).userId, token: login(name).botToken });
+    accounts.registerWeixinAccountId(id);
+    online.add(id);
+  }
+  const deps = {
+    sdk, accounts, stateDirectory, current,
+    async mutate({ afterWrite, mutate }) {
+      assert.deepEqual(afterWrite, { mode: 'auto' });
+      const draft = structuredClone(cfg);
+      await mutate(draft);
+      mutations.push(draft.bindings);
+      cfg = draft;
+    },
+    async rpc(method, params) {
+      assert.equal(params.channel, channel);
+      if (method === 'channels.start') {
+        started.push(params.accountId);
+        online.add(params.accountId);
+        return { started: true };
+      }
+      assert.equal(method, 'channels.status');
+      return { channelAccounts: { [channel]: [...online].map(accountId => ({ accountId, configured: true, running: true })) } };
+    },
+  };
+  const route = name => sdk.resolveAgentRoute({ cfg, channel, accountId: name + '-im-bot',
+    peer: { kind: 'direct', id: login(name).userId } });
+  return { deps, started, mutations, root, route, connect: createMaskConnector(deps) };
+}
+
+test('parallel scans preserve old routes and attach independent first messages to the correct prepared workspace', async t => {
+  const { deps, started, mutations, root, route, connect } = await fixture(t);
+  const { stateDirectory, current, sdk } = deps;
+  const old = ['old', 'other'].map(route);
+  const oldFile = join(root, 'accounts/old-im-bot.json');
+  const snapshot = readFileSync(oldFile);
+  assert.deepEqual(await Promise.all(['first', 'second'].map(who => connect(login(who), check))), ['connected', 'connected']);
+  assert.deepEqual(readFileSync(oldFile), snapshot);
+  assert.deepEqual(started, ['first-im-bot', 'second-im-bot']);
+  assert.equal(mutations.length, 1);
+  assert.equal(current().bindings.filter(row => row.match.accountId === '*').length, 1);
+  assert.deepEqual(['old', 'other'].map(route).map(r => r.sessionKey), old.map(r => r.sessionKey));
+  const paths = [];
+  for (const who of ['first', 'second']) {
+    const { agentId, sessionKey } = route(who);
+    assert.equal(agentId, 'mask');
+    const path = nativeSessionWorkspace(current(), stateDirectory, sessionKey);
+    paths.push(path);
+    const sender = login(who).userId, account = who + '-im-bot';
+    writeFileSync(join(root, 'accounts', account + '.context-tokens.json'), JSON.stringify({ [sender]: 'fixture' }));
+    const entry = { sessionId: 'session-' + who };
+    const turn = createOfficialWechatTurn({ ...deps, route: sdk.resolveAgentRoute, session: {
+      getSessionEntryAsync: async () => entry,
+      prepareSessionEntryPatch: async ({ prepare }) => Object.assign(entry, await prepare(entry)),
+    } });
+    const ctx = { Provider: channel, OriginatingChannel: channel, From: sender, To: sender, OriginatingTo: sender,
+      AccountId: account, ChatType: 'direct', SessionKey: sessionKey };
+    assert.equal(await turn.reply({ ctx, sessionKey }, { cfg: current() }), undefined);
+    assert.equal(entry.sessionRoot, path);
+    assert.equal(entry.spawnedCwd, path);
+  }
+  assert.notEqual(paths[0], paths[1]);
+});
+
+test('existing bot ID, same sender and concurrent duplicate scans cannot replace an account', async t => {
+  const { deps, started, mutations, connect } = await fixture(t);
+  assert.equal(await connect({ ...login('old'), botToken: 'changed' }, check), 'already_bound');
+  assert.equal(await connect({ ...login('new'), userId: login('old').userId }, check), 'already_bound');
+  assert.equal(deps.accounts.loadWeixinAccount('old-im-bot').token, login('old').botToken);
+  assert.equal(mutations.length, 0);
+  assert.deepEqual(await Promise.all([connect(login('new'), check), connect(login('new'), check)]), ['connected', 'already_bound']);
+  assert.deepEqual(started, ['new-im-bot']);
+});
+
+test('unsafe DM scope, conflicting routes, cancelled requests or a broken account index fail before registering', async t => {
+  const { deps, started, mutations, root, connect } = await fixture(t);
+  const cfg = deps.current();
+  await assert.rejects(connect(login('new'), async () => { throw Error('cancelled'); }));
+  cfg.session.dmScope = 'main';
+  await assert.rejects(connect(login('new'), check));
+  cfg.session.dmScope = 'per-account-channel-peer';
+  cfg.bindings.push({ agentId: 'main', match: { channel, accountId: '*' } });
+  await assert.rejects(connect(login('new'), check));
+  cfg.bindings.pop();
+  writeFileSync(join(root, 'accounts.json'), '{');
+  await assert.rejects(connect(login('new'), check));
+  assert.equal(readFileSync(join(root, 'accounts.json'), 'utf8'), '{');
+  assert.equal(mutations.length, 0);
+  assert.deepEqual(started, []);
+});
+
+test('a successful scan without a running channel never reports connected', async t => {
+  const { deps } = await fixture(t);
+  const rpc = (method, params) => method === 'channels.start' ? { started: true } : deps.rpc(method, params);
+  assert.equal(await createMaskConnector({ ...deps, rpc })(login('new'), check), 'activation_unconfirmed');
+});
+
+test('partial channel inventories and stale token files never become a new binding', async t => {
+  const { deps, mutations, root, connect } = await fixture(t);
+  const rpc = async (...args) => ({ ...await deps.rpc(...args), partial: true });
+  await assert.rejects(createMaskConnector({ ...deps, rpc })(login('new'), check));
+  const stale = join(root, 'accounts', 'new-im-bot.context-tokens.json');
+  writeFileSync(stale, '{}');
+  await assert.rejects(connect(login('new'), check));
+  assert.equal(readFileSync(stale, 'utf8'), '{}');
+  assert.equal(mutations.length, 0);
+  assert.equal(existsSync(join(root, 'accounts', 'new-im-bot.json')), false);
+});
+
+test('registration failure is distinct from a rejected login and must not start an account', async t => {
+  const { deps, started } = await fixture(t);
+  const accounts = { ...deps.accounts, registerWeixinAccountId() { throw Error('storage failure'); } };
+  const attach = createMaskConnector({ ...deps, accounts });
+  assert.equal(await attach(login('new'), check), 'storage_unconfirmed');
+  await assert.rejects(attach(login('new'), check));
+  assert.deepEqual(started, []);
+  assert.deepEqual(deps.accounts.listIndexedWeixinAccountIds(), ['old-im-bot', 'other-im-bot']);
+});
+
+test('config publication conflicts leave the new account and all old routes untouched', async t => {
+  const { deps, started } = await fixture(t);
+  const before = structuredClone(deps.current().bindings);
+  const mutate = ({ mutate }) => mutate({ ...deps.current(), bindings: [] });
+  await assert.rejects(createMaskConnector({ ...deps, mutate })(login('new'), check));
+  assert.deepEqual(deps.current().bindings, before);
+  assert.deepEqual(deps.accounts.listIndexedWeixinAccountIds(), ['old-im-bot', 'other-im-bot']);
+  assert.deepEqual(started, []);
+});
+
+test('the native plugin route uses only the authenticated Gateway admin surface', () => {
+  const routes = [];
+  registerWechatBind({ registerHttpRoute(route) { routes.push(route); } }, { stockPackage: '/unused', routingSdkPath: '/sdk/routing.js' });
+  assert.equal(routes.length, 1);
+  const { path, match, auth, gatewayRuntimeScopeSurface } = routes[0];
+  assert.deepEqual([path, match, auth, gatewayRuntimeScopeSurface], ['/api/mask/wechat/bind', 'prefix', 'gateway', 'trusted-operator']);
+});

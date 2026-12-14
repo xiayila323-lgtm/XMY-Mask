@@ -1,8 +1,11 @@
 {
   "id": "xmy-mask-native",
   "name": "XMY Mask Native",
-  "version": "0.2.3",
-  "contracts": {"tools": ["xmy_mask_capabilities", "xmy_mask_dispatch", "xmy_mask_notifications", "xmy_mask_memory", "xmy_mask_files"]},
+  "version": "0.2.4",
+  "contracts": {
+    "tools": ["xmy_mask_capabilities", "xmy_mask_dispatch", "xmy_mask_notifications", "xmy_mask_memory", "xmy_mask_files"],
+    "gatewayMethodDispatch": ["authenticated-request"]
+  },
   "configSchema": {
     "type": "object",
     "additionalProperties": false,
