@@ -22,7 +22,9 @@
 
 ## 微信调用 OPC 数字人
 
-已连接的腾讯原版微信私聊沿用原有 Mask 路由。OpenClaw 在构建提示时提供本轮 OPC 目录，和 `xmy_mask_capabilities` 共用一次读取。目录等待最多 4 秒，超时后普通对话可继续，专业需求仍能通过工具查目录。Mask 根据名称、用途、模式和用户上下文选择数字人，向 `xmy_mask_dispatch` 传入目录原样返回的能力 ID 和用户本轮原话。无需在客户端维护数字人名单。普通办公和公开旅行建议沿用 OpenClaw。公司已有的 JSON 授权、专业调用与小程序任务接口保持独立。
+已连接的腾讯原版微信私聊沿用原有 Mask 路由。构建提示时不再预取 OPC 目录。渠道销售辅导与主理人 90 天事业规划使用 [Mask 本地技能](local-coaching.md)，普通办公和公开旅行建议沿用 OpenClaw。
+
+需要远程服务或询问数字人名单时，Mask 调用 `xmy_mask_capabilities` 读取当前目录，按名称、用途、模式和用户上下文选择数字人。向 `xmy_mask_dispatch` 传入目录原样返回的能力 ID 和相应需求的本轮原话，混合需求仅提交远程部分。无需在客户端维护数字人名单。公司已有的 JSON 授权、专业调用与小程序任务接口保持独立。
 
 本地联调使用腾讯原版微信插件、现有的 Mask 微信会话路由，以及 `xmy-mask-native` 的原生腾讯通道模式（`officialTransport: true` 与已有 `managedAccountIds` 设置）。在 `plugins.entries.xmy-mask-native.config` 合并下列字段。
 

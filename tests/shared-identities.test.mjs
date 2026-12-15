@@ -188,7 +188,6 @@ test('a paired WeChat session can discover and dispatch OPC employees without a 
     officialTransport: true, publicWorkspace, routingSdkPath,
     columbus: { origin: 'https://opc.example.invalid', companyId: 'example-company' },
   });
-  writeFileSync(join(stateDirectory, '.env'), 'XMY_MASK_OPC_TOKEN=fixture-token\n');
   const entry = { sessionId: 'session-b' };
   const apps = [
     { id: 'app_tours', name: '旅行助手', mode: 'workflow', is_virtual_human: true, description: '查询可订旅游产品' },
@@ -278,15 +277,18 @@ test('a paired WeChat session can discover and dispatch OPC employees without a 
   assert.equal(await promptHook.handler({}, { ...promptContext, agentId: 'main' }), undefined);
   assert.equal(await promptHook.handler({}, { ...promptContext, sessionKey: 'agent:mask:dashboard:private' }), undefined);
   assert.deepEqual(requests, []);
-  const contextData = await promptHook.handler({ prompt: '帮我写一句湘江散步的文案' }, promptContext);
-  assert.match(contextData.prependContext, /opc\/app_copy/u);
-  assert.match(contextData.prependContext, /撰写旅行文案/u);
-  assert.match(contextData.prependContext, /查询可订旅游产品/u);
-  assert.doesNotMatch(contextData.prependContext, /app_internal|private-instructions|fixture-token/u);
-  assert.match(contextData.appendSystemContext, /xmy_mask_capabilities/u);
-  assert.match(contextData.appendSystemContext, /xmy_mask_dispatch/u);
-  assert.doesNotMatch(contextData.appendSystemContext, /columbus\.travel-products|app_[a-z0-9]+/iu);
-  assert.deepEqual(requests, ['/api/v1/studio/apps']);
+  // Before the model decides whether it needs a remote service, no catalog or login calls.
+  for (const prompt of ['咖啡店不想打折，怎么回？', '帮我做90天事业规划', '只有周末有空', '整理会议纪要', query]) {
+    const data = await promptHook.handler({ prompt }, promptContext);
+    assert.deepEqual(requests, []);
+    assert.equal(data.prependContext, undefined);
+    assert.match(data.appendSystemContext, /xmy-channel-sales/u);
+    assert.match(data.appendSystemContext, /xmy-mentor-90d/u);
+    assert.match(data.appendSystemContext, /xmy_mask_capabilities/u);
+    assert.match(data.appendSystemContext, /xmy_mask_dispatch/u);
+    assert.doesNotMatch(data.appendSystemContext, /columbus\.travel-products|app_[a-z0-9]+/iu);
+  }
+  writeFileSync(join(stateDirectory, '.env'), 'XMY_MASK_OPC_TOKEN=fixture-token\n');
   const catalogText = (await catalog.execute()).content[0].text;
   assert.doesNotMatch(catalogText, /private-instructions|fixture-token/u);
   const capabilities = JSON.parse(catalogText).capabilities;

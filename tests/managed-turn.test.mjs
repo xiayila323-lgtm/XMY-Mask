@@ -1,9 +1,37 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { projectManagedMaskTurn } from '../plugins/xmy-mask-native/weixin/managed-turn.mjs';
+
+test('local coaching resources are shared without OPC and working drafts remain separate', t => {
+  const state = mkdtempSync(join(tmpdir(), 'xmy-coaching-'));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const publicWorkspace = join(state, 'public');
+  const shared = join(publicWorkspace, 'skills');
+  cpSync(new URL('../agent/skills/', import.meta.url), shared, { recursive: true });
+  const config = {
+    agents: { entries: { mask: { memory: { search: { rememberAcrossConversations: false } } } } },
+    plugins: { entries: { 'xmy-mask-native': { config: { publicWorkspace, managedAccountIds: ['a', 'b'] } } } },
+  };
+  const drafts = ['a', 'b'].map(accountId => {
+    const turn = projectManagedMaskTurn(config, { accountId, principalId: accountId }, state);
+    const [skills] = turn.skills.load.extraDirs;
+    assert.equal(skills, shared);
+    for (const name of ['xmy-channel-sales', 'xmy-mentor-90d']) {
+      assert.ok(readFileSync(join(skills, name, 'SKILL.md'), 'utf8').includes('name: ' + name));
+    }
+    for (const file of ['references/plan.md', 'scripts/plan_docx.py']) {
+      assert.ok(existsSync(join(skills, 'xmy-mentor-90d', file)));
+    }
+    const draft = join(turn.agents.entries.mask.workspace, 'plan.md');
+    writeFileSync(draft, accountId);
+    return draft;
+  });
+  assert.deepEqual(drafts.map(draft => readFileSync(draft, 'utf8')), ['a', 'b']);
+  assert.equal(existsSync(join(shared, 'plan.md')), false);
+});
 
 test('managed turns get separate workspaces and preserve native capabilities', t => {
   const state = mkdtempSync(join(tmpdir(), 'xmy-workspace-'));
