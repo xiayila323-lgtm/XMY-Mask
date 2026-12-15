@@ -4,6 +4,7 @@
 
 | 内容 | 位置 |
 | --- | --- |
+| Mac mini 首次安装、版本更新与回退 | [运行机交接](docs/mac-mini.md) |
 | 角色、行为规则和能力边界 | [agent](agent) |
 | 专属办公、专业需求和调度 Skill | [agent/skills](agent/skills) |
 | 微信试点、桌面 Knowledge 与 MCP 配置模板 | [configs](configs) |

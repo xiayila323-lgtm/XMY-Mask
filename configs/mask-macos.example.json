@@ -1,0 +1,61 @@
+{
+  "gateway": {
+    "mode": "local",
+    "bind": "loopback",
+    "port": 18789,
+    "auth": { "mode": "token", "token": "__LOCAL_GATEWAY_TOKEN__" }
+  },
+  "agents": {
+    "ownership": "explicit",
+    "defaults": { "systemAgent": { "agentId": "main" } },
+    "entries": {
+      "main": { "workspace": "__STATE__/workspace" },
+      "mask": {
+        "name": "mask",
+        "identity": { "name": "mask" },
+        "workspace": "__STATE__/workspace-mask",
+        "agentDir": "__STATE__/agents/mask/agent",
+        "model": "volcengine/deepseek-v4-1-flash-260910",
+        "fastModeDefault": true,
+        "thinkingDefault": "low",
+        "memory": { "search": { "rememberAcrossConversations": false } }
+      }
+    }
+  },
+  "session": { "dmScope": "per-account-channel-peer" },
+  "bindings": [
+    { "agentId": "mask", "match": { "channel": "openclaw-weixin", "accountId": "*" } }
+  ],
+  "skills": { "load": { "extraDirs": ["__STATE__/xmy-mask-runtime/public/skills"] } },
+  "plugins": {
+    "load": { "paths": [
+      "__RUNTIME__/node_modules/@tencent-weixin/openclaw-weixin",
+      "__RELEASE__/plugins/xmy-mask-native"
+    ] },
+    "slots": { "memory": "knowledge" },
+    "entries": {
+      "knowledge": { "enabled": true },
+      "openclaw-weixin": { "enabled": true },
+      "xmy-mask-native": {
+        "enabled": true,
+        "hooks": { "allowConversationAccess": true },
+        "config": {
+          "officialTransport": true,
+          "managedAccountIds": ["__PAIRED_WECHAT_ACCOUNT_ID__"],
+          "identityFile": "__STATE__/xmy-mask-runtime/identities.json",
+          "routingSdkPath": "__RUNTIME__/node_modules/openclaw/dist/plugin-sdk/routing.js",
+          "publicWorkspace": "__STATE__/xmy-mask-runtime/public",
+          "outputGuard": { "directory": "__STATE__/xmy-mask-runtime/private-output" },
+          "proactive": {
+            "directory": "__STATE__/proactive",
+            "workspace": "__STATE__/xmy-mask-runtime/public"
+          },
+          "columbus": {
+            "origin": "__OPC_ORIGIN__",
+            "companyId": "__OPC_COMPANY_ID__"
+          }
+        }
+      }
+    }
+  }
+}
