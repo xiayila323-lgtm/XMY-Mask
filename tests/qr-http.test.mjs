@@ -21,7 +21,7 @@ async function fixture(t, overrides = {}) {
       const pins = [];
       sessions.set(qrContent, { signal, onVerify, resolve, reject, pins });
       signal.addEventListener('abort', () => reject(signal.reason), { once: true });
-      return { qrContent, result, verify(code) { pins.push(code); } };
+      return { qrContent, requestMs: 12, result, verify(code) { pins.push(code); } };
     },
     async connect(value, assertCurrent) {
       await assertCurrent();
@@ -39,6 +39,7 @@ async function fixture(t, overrides = {}) {
     const response = await request('', { method: 'POST', headers: { Accept: 'text/event-stream' } });
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-type'), /text\/event-stream/u);
+    assert.match(response.headers.get('server-timing'), /^load;dur=\d+, weixin;dur=12$/u);
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
     let buffer = '';
     async function next(event) {
@@ -71,6 +72,28 @@ async function fixture(t, overrides = {}) {
   }
   return { request, open, sessions, calls };
 }
+
+test('only an authorized HEAD can prepare the module without opening a ticket', options, async t => {
+  let calls = 0;
+  const prepare = () => { calls++; };
+  const { request, sessions } = await fixture(t, { prepare });
+  const head = { method: 'HEAD' };
+  const denied = await fixture(t, { prepare, scope: () => null });
+  assert.equal((await denied.request('', head)).status, 403);
+  const revoked = await fixture(t, { prepare, scope: () => ({
+    client: { connect: { scopes: ['operator.admin'] } }, gatewayMethodDispatchAllowed: true,
+    hasCurrentClientAuthority: () => false,
+  }) });
+  assert.equal((await revoked.request('', head)).status, 403);
+  assert.equal((await request()).status, 405);
+  assert.equal((await request('/' + randomUUID(), head)).status, 405);
+  assert.equal(calls, 0);
+  const ready = await request('', head);
+  assert.equal(ready.status, 204);
+  assert.match(ready.headers.get('allow'), /POST/u);
+  assert.equal(calls, 1);
+  assert.equal(sessions.size, 0);
+});
 
 test('bind rejects non-admins before creating a QR and hides unknown sessions', options, async t => {
   const denied = await fixture(t, { scope: () => ({ client: { connect: { scopes: ['operator.write'] } },

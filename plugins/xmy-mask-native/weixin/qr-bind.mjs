@@ -4,7 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { nativeSessionWorkspace } from './managed-turn.mjs';
 import { bindPath, createWechatBindHandler } from './qr-http.mjs';
-import { startQrLogin } from './qr-login.mjs';
+import { createQrLogins } from './qr-login.mjs';
 
 const channel = 'openclaw-weixin';
 const dmScope = 'per-account-channel-peer';
@@ -204,7 +204,7 @@ export function registerWechatBind(api, { sdk, stateDirectory, stockPackage, rou
     });
     return createWechatBindHandler({
       scope: getPluginRuntimeGatewayRequestScope, connect,
-      start: options => startQrLogin({ ...options, stockPackage, stateDirectory }),
+      ...createQrLogins({ stockPackage, stateDirectory }),
     });
   }
   api.registerHttpRoute({

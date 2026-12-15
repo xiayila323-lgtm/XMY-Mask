@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
-import { startQrLogin } from '../plugins/xmy-mask-native/weixin/qr-login.mjs';
+import { createQrLogins, startQrLogin } from '../plugins/xmy-mask-native/weixin/qr-login.mjs';
 
 function fixture(t, wait, start = 'return { qrcodeUrl: "mock-private:" + id, sessionKey: id };') {
   const temp = realpathSync(tmpdir());
@@ -36,6 +37,40 @@ function fixture(t, wait, start = 'return { qrcodeUrl: "mock-private:" + id, ses
   `);
   return { stockPackage, stateDirectory, signal: controller.signal, controller };
 }
+
+test('preparation loads once, starts no login and serves only one click', { timeout: 10_000 }, async t => {
+  const paths = fixture(t, 'return { connected: false };',
+    'mark("S"); return { qrcodeUrl: "test", sessionKey: id };');
+  const trace = join(paths.stateDirectory, 'trace');
+  appendFileSync(join(paths.stockPackage, 'dist/src/auth/login-qr.js'), `
+    import { appendFileSync } from 'node:fs';
+    const mark = s => appendFileSync(process.env.OPENCLAW_STATE_DIR + '/trace', s);
+    mark('I');
+  `);
+  const logins = createQrLogins(paths);
+  logins.prepare();
+  logins.prepare();
+  while (!existsSync(trace)) await sleep(10);
+  const aborted = AbortSignal.abort();
+  await assert.rejects(logins.start({ signal: aborted }), { name: 'AbortError' });
+  assert.equal(readFileSync(trace, 'utf8'), 'I');
+  const first = await logins.start({ signal: paths.signal });
+  assert.ok(Number.isInteger(first.requestMs));
+  await first.result;
+  assert.equal(readFileSync(trace, 'utf8'), 'IS');
+  await (await logins.start({ signal: paths.signal })).result;
+  assert.equal(readFileSync(trace, 'utf8'), 'ISIS');
+});
+
+test('an early click and expired preparation both allow a fresh isolated login', async t => {
+  const paths = fixture(t, 'return { connected: false };');
+  const logins = createQrLogins(paths, 20);
+  logins.prepare();
+  assert.deepEqual(await (await logins.start({ signal: paths.signal })).result, { connected: false });
+  logins.prepare();
+  await sleep(100);
+  assert.deepEqual(await (await logins.start({ signal: paths.signal })).result, { connected: false });
+});
 
 test('two QR logins keep PINs, retries, output and credentials isolated', { timeout: 10_000 }, async t => {
   const options = fixture(t, `

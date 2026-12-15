@@ -17,7 +17,7 @@ async function input(req) {
 
 // Keep the authenticated request alive through confirmation and channels.start.
 // No detached task borrows an operator's authority after the response ends.
-export function createWechatBindHandler({ scope, start, connect, ttlMs = 300_000 }) {
+export function createWechatBindHandler({ scope, prepare, start, connect, ttlMs = 300_000 }) {
   const tickets = new Map();
   return async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -38,6 +38,14 @@ export function createWechatBindHandler({ scope, start, connect, ttlMs = 300_000
     const missing = () => json(404, { error: 'not_found' });
     if (!match) return missing();
     const [, lookup, verification] = match;
+    if (!lookup && req.method === 'HEAD' && prepare) {
+      await auth.revalidate?.();
+      if (auth.hasCurrentClientAuthority?.() === false || auth.signal?.aborted) return json(403, { error: 'forbidden' });
+      prepare();
+      res.writeHead(204, { Allow: 'POST, HEAD' });
+      res.end();
+      return true;
+    }
     const method = lookup && !verification ? 'GET' : 'POST';
     if (req.method !== method) {
       res.setHeader('Allow', method);
@@ -83,7 +91,9 @@ export function createWechatBindHandler({ scope, start, connect, ttlMs = 300_000
     }
     let heartbeat;
     try {
+      const started = performance.now();
       const login = await start({ signal, onVerify: () => emit('verify_required') });
+      const total = Math.round(performance.now() - started);
       // Cancellation may race the authority check before awaiting the result.
       login.result.catch(() => {});
       await assertCurrent();
@@ -93,6 +103,9 @@ export function createWechatBindHandler({ scope, start, connect, ttlMs = 300_000
         emit('waiting');
       };
       tickets.set(id, ticket);
+      if (Number.isSafeInteger(login.requestMs) && login.requestMs >= 0) {
+        res.setHeader('Server-Timing', 'load;dur=' + Math.max(0, total - login.requestMs) + ', weixin;dur=' + login.requestMs);
+      }
       res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'X-Accel-Buffering': 'no' });
       res.write('event: qr\ndata: ' + JSON.stringify({ ...view, expiresAt, bindKey: ticket.key, qrContent: login.qrContent }) + '\n\n');
       heartbeat = setInterval(() => res.write(': waiting\n\n'), 15_000).unref();

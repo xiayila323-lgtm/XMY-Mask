@@ -12,17 +12,21 @@ const refreshPrompt = /二维码已过期|正在刷新二维码|多次输入错�
 // Only the low-level login module is read-only. The channel wrapper would
 // persist credentials and remove other bindings before we can check ownership.
 async function readLogin(root) {
+  // Install before import so a click during loading cannot be lost.
+  const start = once(parentPort, 'message');
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   if (pkg.name !== '@tencent-weixin/openclaw-weixin' || pkg.version !== '2.4.10') {
     throw new Error('Unsupported Weixin QR module');
   }
   const moduleUrl = pathToFileURL(join(root, 'dist/src/auth/login-qr.js'));
   const { startWeixinLoginWithQr, waitForWeixinLogin } = await import(moduleUrl.href);
+  if ((await start)[0] !== 'start') throw new Error('Invalid Weixin QR start');
+  const requested = performance.now();
   const { qrcodeUrl, sessionKey } = await startWeixinLoginWithQr({ force: true });
   if (!qrcodeUrl?.trim() || !sessionKey?.trim()) throw new Error('Missing Weixin QR');
   // The port and stdout are separate streams. Publish the handle before
   // polling so even an immediate PIN prompt arrives after the QR.
-  parentPort.postMessage({ type: 'qr', qrContent: qrcodeUrl });
+  parentPort.postMessage({ type: 'qr', qrContent: qrcodeUrl, requestMs: Math.round(performance.now() - requested) });
   await once(parentPort, 'message');
   const data = await waitForWeixinLogin({ sessionKey, timeoutMs });
   if (data.alreadyConnected) return { alreadyConnected: true };
@@ -41,18 +45,54 @@ if (!isMainThread && workerData?.job === job) {
   });
 }
 
-export async function startQrLogin({ stockPackage, stateDirectory, signal, onVerify }) {
+function loginWorker({ stockPackage, stateDirectory }) {
   if (!isAbsolute(stockPackage) || !isAbsolute(stateDirectory)) throw new Error('Invalid Weixin QR paths');
-  const deadline = AbortSignal.timeout(timeoutMs);
-  const stop = signal ? AbortSignal.any([signal, deadline]) : deadline;
-  const aborted = () => new DOMException('Weixin QR login cancelled', 'AbortError');
-  if (stop.aborted) throw aborted();
   const worker = new Worker(new URL(import.meta.url), {
     workerData: { job, stockPackage },
     env: { ...process.env, OPENCLAW_STATE_DIR: stateDirectory, OPENCLAW_LOG_LEVEL: 'FATAL' },
     stdin: true, stdout: true, stderr: true, execArgv: [],
   });
   worker.stderr.resume();
+  return worker;
+}
+
+// At most one unclaimed import per binding handler. It has no login, PIN,
+// request authority or ticket. Never return a claimed worker to the idle slot.
+export function createQrLogins(paths, idleMs = 60_000) {
+  let idle;
+  function prepare() {
+    if (idle) return;
+    const worker = loginWorker(paths);
+    const discard = () => {
+      if (idle?.worker !== worker) return;
+      idle = undefined;
+      clearTimeout(timer);
+      void worker.terminate();
+    };
+    const timer = setTimeout(discard, idleMs).unref();
+    idle = { worker, timer, discard };
+    for (const event of ['error', 'exit', 'message', 'messageerror']) worker.once(event, discard);
+    worker.unref();
+  }
+  function take() {
+    if (!idle) return loginWorker(paths);
+    const { worker, timer, discard } = idle;
+    idle = undefined;
+    clearTimeout(timer);
+    for (const event of ['error', 'exit', 'message', 'messageerror']) worker.off(event, discard);
+    worker.ref();
+    return worker;
+  }
+  return { prepare, start: options => startQrLogin(options, take) };
+}
+
+export async function startQrLogin(options, take = () => loginWorker(options)) {
+  const { signal, onVerify } = options;
+  const deadline = AbortSignal.timeout(timeoutMs);
+  const stop = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  const aborted = () => new DOMException('Weixin QR login cancelled', 'AbortError');
+  if (stop.aborted) throw aborted();
+  const worker = take();
   const ready = Promise.withResolvers();
   const result = Promise.withResolvers();
   let phase = 'starting';
@@ -99,7 +139,7 @@ export async function startQrLogin({ stockPackage, stateDirectory, signal, onVer
   worker.on('message', message => {
     if (message?.type === 'qr' && phase === 'starting') {
       phase = 'waiting';
-      ready.resolve({ qrContent: message.qrContent, result: result.promise, verify });
+      ready.resolve({ qrContent: message.qrContent, requestMs: message.requestMs, result: result.promise, verify });
       worker.postMessage('poll');
     } else if (message?.type === 'result' && message.value && phase === 'waiting') {
       finish(null, message.value);
@@ -107,5 +147,6 @@ export async function startQrLogin({ stockPackage, stateDirectory, signal, onVer
       fail();
     }
   });
+  worker.postMessage('start');
   return ready.promise;
 }
