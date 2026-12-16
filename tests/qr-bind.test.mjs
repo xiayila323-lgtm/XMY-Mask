@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { createMaskConnector, registerWechatBind } from '../plugins/xmy-mask-native/weixin/qr-bind.mjs';
 import { createOfficialWechatTurn } from '../plugins/xmy-mask-native/weixin/official-turn.mjs';
-import { nativeSessionWorkspace } from '../plugins/xmy-mask-native/weixin/managed-turn.mjs';
+import { loadWechatRole, nativeSessionWorkspace } from '../plugins/xmy-mask-native/weixin/managed-turn.mjs';
 
 const channel = 'openclaw-weixin';
 const localSdk = {
@@ -60,6 +60,7 @@ async function fixture(t) {
   const publicWorkspace = join(stateDirectory, 'shared');
   mkdirSync(publicWorkspace);
   writeFileSync(join(publicWorkspace, 'IDENTITY.md'), 'Mask');
+  writeFileSync(join(publicWorkspace, 'AGENTS.md'), 'shared WeChat role');
   const settings = { officialTransport: true, publicWorkspace, managedAccountIds: ['old-im-bot'] };
   let cfg = {
     gateway: { bind: 'loopback' }, session: { dmScope: 'per-account-channel-peer' },
@@ -131,6 +132,9 @@ test('parallel scans preserve old routes and attach independent first messages t
     assert.equal(await turn.reply({ ctx, sessionKey }, { cfg: current() }), undefined);
     assert.equal(entry.sessionRoot, path);
     assert.equal(entry.spawnedCwd, path);
+    const context = { agentId, sessionKey, bootstrapFiles: [] };
+    await loadWechatRole({ context }, stateDirectory, current());
+    assert.equal(context.bootstrapFiles[0].content, 'shared WeChat role');
   }
   assert.notEqual(paths[0], paths[1]);
 });

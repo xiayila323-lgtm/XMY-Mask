@@ -1,0 +1,125 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { loadWechatRole, nativeSessionWorkspace, wechatToolBoundary } from '../plugins/xmy-mask-native/weixin/managed-turn.mjs';
+
+function fixture(t) {
+  const state = realpathSync(mkdtempSync(join(tmpdir(), 'mask-role-')));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const root = join(state, 'public');
+  mkdirSync(root);
+  for (const name of ['AGENTS', 'SOUL', 'IDENTITY', 'CAPABILITIES']) {
+    writeFileSync(join(root, name + '.md'), name + '-v1');
+  }
+  const cfg = { plugins: { entries: { 'xmy-mask-native': { config: {
+    publicWorkspace: root, managedAccountIds: ['one', 'two'],
+  } } } } };
+  const key = id => 'agent:mask:openclaw-weixin:' + id + ':direct:peer-' + id;
+  const workspace = id => nativeSessionWorkspace(cfg, state, key(id), true);
+  const load = async (id, bootstrapFiles = []) => {
+    const context = { cfg, agentId: 'mask', sessionKey: key(id), workspaceDir: workspace(id), bootstrapFiles };
+    await loadWechatRole({ context }, state, cfg);
+    return context.bootstrapFiles;
+  };
+  return { state, root, cfg, key, workspace, load };
+}
+
+test('existing and new WeChat workspaces share role updates and rollback without rewriting personal files', async t => {
+  const { root, workspace, load } = fixture(t);
+  const old = workspace('one');
+  const originals = ['AGENTS.md', 'SOUL.md', 'IDENTITY.md', 'CAPABILITIES.md', 'USER.md', 'MEMORY.md', 'tasks.txt']
+    .map(name => ({ name, path: join(old, name), content: 'personal-' + name }));
+  for (const file of originals) writeFileSync(file.path, file.content);
+  const v1 = await load('one', originals);
+  assert.deepEqual(v1.map(file => file.content), ['AGENTS-v1\n\nCAPABILITIES-v1', 'SOUL-v1', 'IDENTITY-v1']);
+  for (const file of v1) assert.equal(file.path, join(root, file.name));
+  writeFileSync(join(root, 'AGENTS.md'), 'AGENTS-v2');
+  const [a, b] = await Promise.all([load('one', originals), load('two')]);
+  assert.deepEqual(a, b);
+  assert.equal(a[0].content, 'AGENTS-v2\n\nCAPABILITIES-v1');
+  assert.notEqual(workspace('two'), old);
+  assert.deepEqual(readdirSync(workspace('two')), []);
+  writeFileSync(join(root, 'AGENTS.md'), 'AGENTS-v1');
+  assert.deepEqual(await load('one', originals), v1);
+  for (const file of originals) assert.equal(readFileSync(file.path, 'utf8'), file.content);
+});
+
+test('role is scoped to managed Mask direct WeChat sessions, independent of OPC and business IDs', async t => {
+  const { state, cfg, key } = fixture(t);
+  const files = [{ name: 'USER.md', content: 'desktop private notes' }];
+  for (const [agentId, sessionKey] of [
+    ['main', key('one')], ['mask', 'agent:mask:main'], ['mask', key('unmanaged')],
+    ['mask', key('one').replace(':direct:', ':group:')], ['mask', key('one').replace(':one:', ':one2:')],
+  ]) {
+    const context = { agentId, sessionKey, bootstrapFiles: files };
+    await loadWechatRole({ context }, state, cfg);
+    assert.equal(context.bootstrapFiles, files);
+  }
+  cfg.plugins.entries['xmy-mask-native'].config.officialTransport = true;
+  const context = { bootstrapFiles: files };
+  await loadWechatRole({ sessionKey: key('three'), context }, state, cfg);
+  assert.equal(context.bootstrapFiles.length, 3);
+  assert.ok(context.bootstrapFiles.every(file => !file.content.includes('private')));
+});
+
+test('invalid role files cannot inject linked data or restore a stale role', async t => {
+  const { state, root, cfg, key } = fixture(t);
+  const context = { sessionKey: key('one'), bootstrapFiles: [{ name: 'AGENTS.md', content: 'stale' }] };
+  const agents = join(root, 'AGENTS.md');
+  writeFileSync(agents, ' ');
+  await assert.rejects(loadWechatRole({ context }, state, cfg), /Missing public/u);
+  assert.deepEqual(context.bootstrapFiles, []);
+  linkSync(agents, join(state, 'duplicate'));
+  await assert.rejects(loadWechatRole({ context }, state, cfg), /Unexpected item/u);
+  assert.deepEqual(context.bootstrapFiles, []);
+});
+
+test('WeChat management boundaries leave native business tools, local learning and ordinary chats alone', t => {
+  const { cfg, key } = fixture(t);
+  const settings = cfg.plugins.entries['xmy-mask-native'].config;
+  settings.officialTransport = true;
+  for (const id of ['one', 'new-qr']) {
+    const ctx = { agentId: 'mask', sessionKey: key(id), requester: { channel: 'openclaw-weixin' } };
+    const call = (toolName, params = {}) => wechatToolBoundary({ toolName, params }, ctx, settings);
+    for (const name of ['openclaw', 'gateway', 'plugins', 'secrets', 'terminal', 'process', 'nodes', 'computer', 'portal', 'exec']) {
+      assert.equal(call(name).block, true, name);
+    }
+    assert.equal(call('exec', { host: 'gateway' }).block, true);
+    assert.equal(call('exec', { host: 'sandbox', elevated: true }).block, true);
+    assert.equal(call('exec', { host: 'sandbox' }), undefined);
+    for (const name of ['read', 'edit', 'write', 'pdf', 'code_execution', 'web_search', 'browser', 'image_generate',
+      'view_image', 'skills_read', 'skill_workshop', 'personal_instructions', 'xmy_mask_memory', 'xmy_mask_files',
+      'xmy_mask_capabilities', 'xmy_mask_dispatch', 'xmy_mask_notifications', 'message', 'session_status']) {
+      assert.equal(call(name), undefined, name);
+    }
+    assert.equal(call('sessions_history', { sessionKey: key('two') }).block, true);
+    assert.equal(call('sessions_history', { sessionKey: ctx.sessionKey }), undefined);
+    assert.equal(call('session_status', { sessionKey: 'current' }), undefined);
+    assert.equal(wechatToolBoundary({ toolName: 'gateway' }, { ...ctx, requester: { channel: 'webchat' } }, settings), undefined);
+    assert.equal(wechatToolBoundary({ toolName: 'gateway' }, { ...ctx, agentId: 'main' }, settings), undefined);
+  }
+});
+
+// The same installed SDK used for the QR routing tests exercises the real two-directory loader.
+if (process.env.XMY_QR_ROUTING_SDK) test('OpenClaw loads the shared WeChat role once per turn and retains desktop context separately', t => {
+  const { state, root, cfg, key, workspace } = fixture(t);
+  const desktop = join(state, 'desktop');
+  const personal = workspace('one');
+  mkdirSync(desktop);
+  writeFileSync(join(desktop, 'AGENTS.md'), 'desktop-role');
+  writeFileSync(join(desktop, 'USER.md'), 'desktop-private');
+  writeFileSync(join(desktop, 'MEMORY.md'), 'desktop-memory');
+  writeFileSync(join(personal, 'AGENTS.md'), 'stale-role');
+  // The SDK keeps its state database open until process exit on Windows.
+  execFileSync(process.execPath, [
+    fileURLToPath(new URL('./fixtures/role-sdk.mjs', import.meta.url)),
+    JSON.stringify({ root, desktop, personal, cfg, sessionKey: key('one') }),
+  ], {
+    env: { ...process.env, OPENCLAW_STATE_DIR: state, OPENCLAW_CONFIG_PATH: join(state, 'openclaw.json') },
+    timeout: 120_000,
+  });
+});

@@ -135,6 +135,7 @@ test('the shared plugin preserves other agents and the separate legacy Mask bind
   maskPlugin.register({
     config: cfg, pluginConfig,
     runtime: { state: { resolveStateDir: () => stateDirectory } },
+    registerHook(name, handler) { hooks.set(name, [handler]); },
     on(name, handler) {
       if (!hooks.has(name)) hooks.set(name, []);
       hooks.get(name).push(handler);
@@ -163,7 +164,8 @@ test('the shared plugin preserves other agents and the separate legacy Mask bind
   // An operator can reopen that same session without becoming its WeChat owner.
   // Native tools use OpenClaw's current authority. Mask's personal tools still require WeChat identity.
   assert.equal(hooks.has('before_prompt_build'), false);
-  assert.equal(hooks.has('before_tool_call'), false);
+  assert.equal(hooks.get('agent:bootstrap').length, 1);
+  assert.equal(hooks.get('before_tool_call')[0]({ toolName: 'gateway' }, { ...context, channelId: 'webchat' }), undefined);
   assert.equal(factory.create({ ...context, messageChannel: 'webchat' }), null);
 });
 
@@ -241,6 +243,7 @@ test('a paired WeChat session can discover and dispatch OPC employees without a 
       } },
     },
     on(name, handler, options) { hooks.set(name, { handler, options }); },
+    registerHook(name, handler, options) { hooks.set(name, { handler, options }); },
     registerTool(registration) { factory = registration; },
   });
   const context = {
@@ -255,6 +258,7 @@ test('a paired WeChat session can discover and dispatch OPC employees without a 
     } },
   };
   // The native hook prepares the owner workspace. The model decides whether to call a tool.
+  assert.equal(hooks.get('agent:bootstrap').options.name, 'xmy-mask-wechat-public-role');
   const query = '我想要陕西的旅游海报产品';
   for (const Body of ['请整理会议纪要', '云南有哪些地方适合亲子玩？', query]) {
     const ctx = {

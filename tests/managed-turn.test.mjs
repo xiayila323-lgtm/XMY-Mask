@@ -65,7 +65,7 @@ test('managed turns get separate workspaces and preserve native capabilities', t
   assert.deepEqual(result.skills.load, { watch: true, extraDirs: [join(state, 'extra'), sharedDirectory] });
   assert.deepEqual(cfg.skills.load.extraDirs, [join(state, 'extra')]);
   assert.equal(existsSync(join(personalWorkspace, 'skills')), false);
-  assert.equal(readFileSync(join(personalWorkspace, 'AGENTS.md'), 'utf8'), 'Public Mask role');
+  assert.equal(existsSync(join(personalWorkspace, 'AGENTS.md')), false);
   const other = projectManagedMaskTurn(cfg, { accountId: 'bot-b', principalId: 'principal-b' }, state);
   assert.notEqual(other.agents.entries.mask.workspace, personalWorkspace);
   assert.equal(existsSync(join(other.agents.entries.mask.workspace, 'skills')), false);

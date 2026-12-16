@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { constants, copyFileSync, lstatSync, mkdirSync, readdirSync, realpathSync } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync, realpathSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
 
 const publicFiles = new Set(['AGENTS.md', 'SOUL.md', 'IDENTITY.md', 'CAPABILITIES.md']);
@@ -15,12 +16,16 @@ function verifyPublicWorkspace(stateDirectory, workspace) {
       !lstatSync(workspace).isDirectory() || relative(workspace, root)) {
     throw new Error('Managed Mask public workspace is outside its approved state');
   }
+  const files = [];
   for (const entry of readdirSync(root, { withFileTypes: true })) {
-    if (publicFiles.has(entry.name) && entry.isFile() && lstatSync(join(root, entry.name)).nlink === 1) continue;
+    if (publicFiles.has(entry.name) && entry.isFile() && lstatSync(join(root, entry.name)).nlink === 1) {
+      files.push(entry.name);
+      continue;
+    }
     if (entry.name === 'skills' && entry.isDirectory()) continue;
     throw new Error('Unexpected item in the managed Mask public workspace');
   }
-  return root;
+  return { root, files };
 }
 
 function ensureDirectory(directory) {
@@ -31,14 +36,52 @@ function ensureDirectory(directory) {
   return directory;
 }
 
-function seedPublicRoleFiles(source, workspace) {
-  for (const name of publicFiles) {
-    try {
-      copyFileSync(join(source, name), join(workspace, name), constants.COPYFILE_EXCL);
-    } catch (error) {
-      if (error.code !== 'ENOENT' && error.code !== 'EEXIST') throw error;
-    }
+function isWechatSession(agentId, key, settings) {
+  if (agentId && agentId !== 'mask') return false;
+  const account = /^agent:mask:openclaw-weixin:([^:]+):direct:.+$/u.exec(key)?.[1];
+  // Official QR binding adds a native route, not a business identity record.
+  return Boolean(account && (settings?.officialTransport === true || settings?.managedAccountIds?.includes(account)));
+}
+
+const hostTools = new Set(['gateway', 'openclaw', 'plugins', 'nodes', 'computer', 'terminal', 'portal', 'secrets', 'process']);
+
+export function wechatToolBoundary(event, ctx, settings) {
+  if (!isWechatSession(ctx.agentId, ctx.sessionKey, settings)) return;
+  const channel = ctx.requester?.channel ?? ctx.channelId;
+  if (channel && channel !== 'openclaw-weixin') return;
+  const { toolName, params = {} } = event;
+  // OpenClaw rejects explicit sandbox execution if no isolated runtime exists.
+  const hostExec = toolName === 'exec' && (params.host !== 'sandbox' || params.elevated === true);
+  if (hostTools.has(toolName) || hostExec) {
+    return { block: true, blockReason: '微信不能操作宿主机或管理系统。请使用已授权的业务工具或隔离环境完成任务。' };
   }
+  if ((toolName.startsWith('sessions_') || toolName === 'session_status') &&
+      params.sessionKey && params.sessionKey !== 'current' && params.sessionKey !== ctx.sessionKey) {
+    return { block: true, blockReason: '只能操作当前微信会话。' };
+  }
+}
+
+// OpenClaw can bootstrap both the desktop agent and its execution directory.
+// Use the same public paths in both passes so a legacy local AGENTS is not appended.
+export async function loadWechatRole(event, stateDirectory, config) {
+  const ctx = event.context;
+  const key = ctx.sessionKey ?? event.sessionKey;
+  const settings = config?.plugins?.entries?.['xmy-mask-native']?.config;
+  if (!isWechatSession(ctx.agentId, key, settings)) return;
+
+  // Do not inherit desktop USER/MEMORY/BOOTSTRAP, even on a failed public read.
+  // The verified owner's preferences continue to come from xmy_mask_memory.
+  ctx.bootstrapFiles = [];
+  const { root, files } = verifyPublicWorkspace(stateDirectory, settings.publicWorkspace);
+  const text = new Map(await Promise.all(files.map(async name =>
+    [name, await readFile(join(root, name), 'utf8')])));
+  if (!text.get('AGENTS.md')?.trim()) throw new Error('Missing public Mask WeChat role');
+  // CAPABILITIES is a Mask document, not a native bootstrap file name.
+  const capabilities = text.get('CAPABILITIES.md');
+  if (capabilities) text.set('AGENTS.md', text.get('AGENTS.md') + '\n\n' + capabilities);
+  ctx.bootstrapFiles = ['AGENTS.md', 'SOUL.md', 'IDENTITY.md']
+    .filter(name => text.has(name))
+    .map(name => ({ name, path: join(root, name), content: text.get(name), missing: false }));
 }
 
 // The host owns the session record. A directory key is never a business identity.
@@ -46,10 +89,9 @@ export function nativeSessionWorkspace(config, stateDirectory, sessionKey, initi
   const root = join(realpathSync(stateDirectory), 'xmy-native-workspaces');
   const workspace = join(root, createHash('sha256').update(sessionKey, 'utf8').digest('hex'));
   if (initialize) {
-    const shared = verifyPublicWorkspace(stateDirectory, config.plugins.entries['xmy-mask-native'].config.publicWorkspace);
+    verifyPublicWorkspace(stateDirectory, config.plugins.entries['xmy-mask-native'].config.publicWorkspace);
     ensureDirectory(root);
     ensureDirectory(workspace);
-    seedPublicRoleFiles(shared, workspace);
   } else if (!lstatSync(workspace).isDirectory() || relative(workspace, realpathSync(workspace))) {
     throw new Error('Invalid WeChat session workspace');
   }
@@ -64,11 +106,10 @@ export function projectManagedMaskTurn(config, identity, stateDirectory) {
       !identity?.principalId || mask.memory?.search?.rememberAcrossConversations !== false) {
     throw new Error('Managed Mask requires verified identity and disabled cross-session recall');
   }
-  const publicWorkspace = verifyPublicWorkspace(stateDirectory, settings.publicWorkspace);
+  const { root: publicWorkspace } = verifyPublicWorkspace(stateDirectory, settings.publicWorkspace);
   const personalRoot = ensureDirectory(join(realpathSync(stateDirectory), 'xmy-native-workspaces'));
   const principalKey = createHash('sha256').update(identity.principalId, 'utf8').digest('hex');
   const workspace = ensureDirectory(join(personalRoot, principalKey));
-  seedPublicRoleFiles(publicWorkspace, workspace);
   const sharedSkills = join(publicWorkspace, 'skills');
   const load = config.skills?.load;
   const extraDirs = [...new Set([...(load?.extraDirs ?? []), sharedSkills])];

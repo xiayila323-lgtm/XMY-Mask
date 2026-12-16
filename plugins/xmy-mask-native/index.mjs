@@ -11,6 +11,7 @@ import { createPersonalTools } from './personal-data.mjs';
 import { createSharedWechatResolver, sharedWechatManagesAccount } from './weixin/shared-identities.mjs';
 import { privateReporter, wechatOutputHook } from './weixin/output.mjs';
 import { createOfficialWechatTurn } from './weixin/official-turn.mjs';
+import { loadWechatRole, wechatToolBoundary } from './weixin/managed-turn.mjs';
 
 const channel = 'openclaw-weixin';
 const require = createRequire(import.meta.url);
@@ -141,6 +142,12 @@ function registerShared(api, config) {
   const { buildAgentSessionKey, resolveAgentRoute } = sdk;
   const resolve = createSharedWechatResolver({ buildAgentSessionKey, resolveAgentRoute, stateDirectory });
   const current = context => context?.getRuntimeConfig?.() ?? api.runtime.config?.current?.() ?? api.config;
+  if (scoped) {
+    api.registerHook('agent:bootstrap',
+      event => loadWechatRole(event, stateDirectory, event.context.cfg ?? current()),
+      { name: 'xmy-mask-wechat-public-role' });
+    api.on('before_tool_call', (event, context) => wechatToolBoundary(event, context, config));
+  }
 
   function ingressIdentity(event, context) {
     if (context?.channelId !== channel || event?.isGroup === true || event?.metadata?.isGroup === true ||

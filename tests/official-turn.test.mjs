@@ -280,7 +280,7 @@ test('paired WeChat users keep the original dispatch and separate native workspa
   assert.notEqual(a.spawnedCwd,b.spawnedCwd);
   assert.equal(a.sessionRoot,a.spawnedCwd);
   assert.equal(a.permissionMode,'workspace');
-  assert.equal(readFileSync(join(a.spawnedCwd,'IDENTITY.md'),'utf8'),'共享身份');
+  assert.equal(existsSync(join(a.spawnedCwd,'IDENTITY.md')),false);
   assert.equal(existsSync(join(a.spawnedCwd,'skills')),false);
   assert.equal('principalId' in a,false);
   assert.equal(await f.incoming('one'),undefined);
