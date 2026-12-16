@@ -1,4 +1,4 @@
-"""Build a local, editable Word plan from the skill's four-table Markdown format."""
+"""Render a local coaching note with editable paragraphs, headings and tables."""
 import re
 import sys
 from io import BytesIO
@@ -8,12 +8,7 @@ from zipfile import ZipFile, ZIP_DEFLATED
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
-ACTION = ["这段要做到什么", "具体怎么做", "什么时候往下走"]
-HEADERS = [
-    ["你手里有什么", "能用来帮谁做什么", "先问清什么"],
-    ACTION, ACTION, ["总利润", "旅游业绩", "自办活动", "主理人孵化"],
-]
-DAYS = [[], [(1, 7), (8, 15), (16, 30)], [(31, 45), (46, 60), (61, 75), (76, 90)], []]
+WIDTHS = {2: (3500, 6000), 3: (2520, 3720, 3260), 4: (2375,) * 4}
 
 
 def cells(line):
@@ -22,21 +17,15 @@ def cells(line):
     return [s.strip().replace(r"\|", "|") for s in re.split(r"(?<!\\)\|", line[1:-1])]
 
 
-def check_table(index, rows):
-    headers = HEADERS[index]
-    if rows[0] != headers or len(rows) < 3 or any(len(r) != len(headers) for r in rows):
-        raise ValueError(f"第 {index+1} 章表头、列数或数据行有误")
+def check_table(rows):
+    columns = len(rows[0])
+    if columns not in WIDTHS or len(rows) < 3 or any(len(r) != columns for r in rows):
+        raise ValueError("请检查表头、分隔行和数据行，每行须有相同的 2 至 4 列")
     if any(not re.fullmatch(r":?-{3,}:?", cell) for cell in rows[1]):
         raise ValueError("检查表头下的 Markdown 分隔行")
-    data = rows[2:]
-    if any(not cell for row in data for cell in row):
-        raise ValueError("表格有空白单元格，缺失目标请填「未提供」")
-    if len(data) not in ((1, 2, 3), (3,), (4,), (1,))[index]:
-        raise ValueError(f"第 {index+1} 章表格行数不符")
-    for row, (start, end) in zip(data, DAYS[index]):
-        if not re.match(fr"第\s*{start}\s*[-–—~～至到]\s*{end}\s*天", row[0]):
-            raise ValueError(f"检查阶段顺序，第 {start}–{end} 天应写在首列开头")
-    return [headers, *data]
+    if any(not cell for row in rows for cell in row):
+        raise ValueError("表格有空白单元格，信息缺失时请填「未提供」")
+    return [rows[0], *rows[2:]]
 
 
 def paragraph(text, style="Normal"):
@@ -45,7 +34,7 @@ def paragraph(text, style="Normal"):
 
 
 def table(rows):
-    widths = [2375] * 4 if len(rows[0]) == 4 else [2520, 3720, 3260]
+    widths = WIDTHS[len(rows[0])]
     borders = "".join(f'<w:{side} w:val="single" w:sz="5" w:color="CBD7DB"/>'
                       for side in ("top", "left", "bottom", "right", "insideH", "insideV"))
     padding = "".join(f'<w:{side} w:w="95" w:type="dxa"/>' for side in ("top", "left", "bottom", "right"))
@@ -63,36 +52,39 @@ def table(rows):
 
 
 def body(source):
-    if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", source):
-        raise ValueError("正文含非法控制字符")
-    lines = [s.strip() for s in source.splitlines() if s.strip()]
-    if len(lines) < 5 or not re.fullmatch(r"享梦游·.+90天专属事业发展计划", lines[0]) or \
-            lines[1] != "公司送给你的第一份创业赋能礼物" or not lines[2].startswith("## 写给"):
-        raise ValueError("请先完成计划标题、赠语与短笺")
-    xml = [paragraph(lines[0], "Title"), paragraph(lines[1], "Subtitle"), paragraph(lines[2][3:], "Heading2")]
-    i, chapter, tables = 3, 0, 0
+    if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", source):
+        raise ValueError("正文含无效字符")
+    lines = [s.strip() for s in source.strip().splitlines()]
+    if len(lines) < 2 or lines[0].startswith(("#", "|")):
+        raise ValueError("首行写纯文本标题，另起一行写正文")
+    xml = [paragraph(lines[0], "Title")]
+    pending_heading = 0
+    i = 1
     while i < len(lines):
         line = lines[i]
+        i += 1
+        if not line:
+            continue
         if line.startswith("#"):
-            if (chapter == 0 and i < 5) or chapter != tables or chapter >= 4 or not line.startswith(f"# 0{chapter+1} "):
-                raise ValueError("需要短笺两段、按序四章、每章一张表")
-            xml.append(paragraph(line[2:], "Heading1"))
-            chapter += 1
-        elif line.startswith("|"):
-            if chapter != tables + 1:
-                raise ValueError("请在对应章节内各放一张表")
-            rows = []
+            heading = re.fullmatch(r"(#{1,2})\s+(.+)", line)
+            if not heading or len(heading[1]) <= pending_heading:
+                raise ValueError("请检查 # 或 ## 小标题，以及上一节是否缺少正文")
+            pending_heading = len(heading[1])
+            xml.append(paragraph(heading[2], f"Heading{pending_heading}"))
+            continue
+        pending_heading = 0
+        if line.startswith("|"):
+            rows = [cells(line)]
             while i < len(lines) and lines[i].startswith("|"):
                 rows.append(cells(lines[i]))
                 i += 1
-            xml.append(table(check_table(tables, rows)))
-            tables += 1
-            continue
+            xml.append(table(check_table(rows)))
         else:
+            if line.endswith("|") and not line.endswith(r"\|"):
+                raise ValueError("表格每行需用竖线开头")
             xml.append(paragraph(line))
-        i += 1
-    if tables != 4 or lines[-1].startswith("|"):
-        raise ValueError("计划不完整，请检查四张表和末尾求助语")
+    if pending_heading:
+        raise ValueError("最后一个小标题下缺少正文")
     return "".join(xml)
 
 
@@ -100,11 +92,11 @@ def styles():
     parts = [f'<w:styles xmlns:w="{W}">']
     for name, size, color, before, after in [
         ("Normal", 22, "192F3D", 75, 90), ("Title", 36, "123843", 0, 40),
-        ("Subtitle", 21, "196764", 0, 80), ("Heading1", 28, "155754", 220, 90),
+        ("Heading1", 28, "155754", 220, 90),
         ("Heading2", 24, "155754", 150, 60), ("Column", 20, "FFFFFF", 0, 0),
         ("Cell", 20, "192F3D", 0, 0),
     ]:
-        bold = '<w:b/>' if name not in ("Normal", "Cell", "Subtitle") else ""
+        bold = '<w:b/>' if name not in ("Normal", "Cell") else ""
         keep = '<w:keepNext/>' if name not in ("Normal", "Cell") else ""
         outline = f'<w:outlineLvl w:val="{int(name[-1])-1}"/>' if name.startswith("Heading") else ""
         parts.append(f'<w:style w:type="paragraph" w:styleId="{name}"><w:name w:val="{name}"/>'

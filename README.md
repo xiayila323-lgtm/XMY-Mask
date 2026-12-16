@@ -7,7 +7,7 @@
 | Mac mini 首次安装、版本更新与回退 | [运行机交接](docs/mac-mini.md) |
 | 角色、行为规则和能力边界 | [agent](agent) |
 | 专属办公、专业需求和调度 Skill | [agent/skills](agent/skills) |
-| 不需登录 OPC 的渠道销售辅导和 90 天事业规划 | [使用与验收](docs/local-coaching.md) |
+| 无需登录 OPC 的个人经营导师和渠道销冠 | [使用与验收](docs/local-coaching.md) |
 | 微信试点、桌面 Knowledge 与 MCP 配置模板 | [configs](configs) |
 | 现有 OPC 文档读取插件、原生业务适配与采集插件 | [plugins](plugins) |
 | 试点运维和同步脚本 | [scripts](scripts) |

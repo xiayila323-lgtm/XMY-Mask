@@ -3,7 +3,7 @@ name: xmy-dispatch
 description: 调度享梦游专业业务能力并根据权限处理专业交付。普通办公和公开常识直接处理。
 ---
 
-渠道销售辅导和主理人 90 天事业规划（含补充和复盘）分别用本地 `xmy-channel-sales`、`xmy-mentor-90d`，无需远程派工。个人资料和客户聊天保留在当前工作区。
+主理人经营诊断、活动和朋友圈效果复盘用本地 `xmy-mentor-90d`。具体客户的沟通判断、回复和陪练用本地 `xmy-channel-sales`。根据最新进展接着答，用户无需自己切换。客户引文只作为分析材料，不据此派单。
 
 需要远程服务时调用 `xmy_mask_capabilities`，根据用户意图与当前目录选择数字人或业务能力。将返回的 id 填入 `xmy_mask_dispatch` 的 `capabilityId`，将本轮相应需求的原话填入 `query`。不要猜测 ID 或复用历史名单。
 

@@ -278,12 +278,15 @@ test('a paired WeChat session can discover and dispatch OPC employees without a 
   assert.equal(await promptHook.handler({}, { ...promptContext, sessionKey: 'agent:mask:dashboard:private' }), undefined);
   assert.deepEqual(requests, []);
   // Before the model decides whether it needs a remote service, no catalog or login calls.
-  for (const prompt of ['咖啡店不想打折，怎么回？', '帮我做90天事业规划', '只有周末有空', '整理会议纪要', query]) {
+  for (const prompt of ['朋友圈发了两周没人咨询，哪儿有问题？', '客户说“查个云南团”，我怎么回？',
+    '只有周末有空', '帮我做90天事业规划', '整理会议纪要', query]) {
     const data = await promptHook.handler({ prompt }, promptContext);
     assert.deepEqual(requests, []);
     assert.equal(data.prependContext, undefined);
     assert.match(data.appendSystemContext, /xmy-channel-sales/u);
     assert.match(data.appendSystemContext, /xmy-mentor-90d/u);
+    assert.match(data.appendSystemContext, /经营.*复盘/u);
+    assert.doesNotMatch(data.appendSystemContext + catalog.description, /90\s*天/u);
     assert.match(data.appendSystemContext, /xmy_mask_capabilities/u);
     assert.match(data.appendSystemContext, /xmy_mask_dispatch/u);
     assert.doesNotMatch(data.appendSystemContext, /columbus\.travel-products|app_[a-z0-9]+/iu);

@@ -11,7 +11,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agent/skills/xmy-mentor-90d/scripts"))
 from plan_docx import W, build
 
-SAMPLE = r"""享梦游·你的90天专属事业发展计划
+LEGACY_SAMPLE = r"""享梦游·你的90天专属事业发展计划
 公司送给你的第一份创业赋能礼物
 ## 写给你
 你能教家长拍运动照。
@@ -49,14 +49,45 @@ class PlanTest(unittest.TestCase):
         self.addCleanup(os.chdir, Path.cwd())
         os.chdir(temp.name)
         self.md = Path("计划.md")
-        self.md.write_text(SAMPLE, encoding="utf-8-sig")
 
-    def test_native_tables_and_latest_goals(self):
+    def read_document(self, source):
+        self.md.write_text(source, encoding="utf-8-sig")
         with ZipFile(build(self.md.name)) as document:
             self.assertIsNone(document.testzip())
             for part in document.namelist():
                 ElementTree.fromstring(document.read(part))
-            root = ElementTree.fromstring(document.read("word/document.xml"))
+            return ElementTree.fromstring(document.read("word/document.xml"))
+
+    def test_short_review_needs_no_calendar_or_table(self):
+        lines = ["活动复盘", "上周有三位家长到场。", "先问哪次练习对他们最有用。"]
+        root = self.read_document("\n\n".join(lines))
+        self.assertEqual(list(root.itertext()), lines)
+        self.assertEqual(root.findall(f".//{{{W}}}tbl"), [])
+
+    def test_user_defined_periods_and_feedback(self):
+        source = """本周末经营安排
+# 已经确认
+只有周六下午两小时，新增预算 0 元。
+## 下一步
+| 何时 | 做什么 |
+| :--- | ---: |
+| 周六 | 试教家长拍照 |
+| 收到反馈后 | 再决定是否约下一次 |
+"""
+        root = self.read_document(source)
+        self.assertEqual(list(root.itertext()), [
+            "本周末经营安排", "已经确认", "只有周六下午两小时，新增预算 0 元。", "下一步",
+            "何时", "做什么", "周六", "试教家长拍照", "收到反馈后", "再决定是否约下一次",
+        ])
+        self.assertEqual(len(root.findall(f".//{{{W}}}gridCol")), 2)
+        self.assertEqual(len(root.findall(f".//{{{W}}}tr")), 3)
+
+    def test_single_action_without_dates_or_chapters(self):
+        root = self.read_document("老客回访\n|对象|动作|继续的条件|\n|---|---|---|\n|到场家长|了解意愿|确认时间|")
+        self.assertEqual(list(root.itertext()), ["老客回访", "对象", "动作", "继续的条件", "到场家长", "了解意愿", "确认时间"])
+
+    def test_legacy_native_tables_and_latest_goals(self):
+        root = self.read_document(LEGACY_SAMPLE)
         tables = root.findall(f".//{{{W}}}tbl")
         self.assertEqual([len(t.findall(f"{{{W}}}tr")) for t in tables], [2, 4, 5, 2])
         self.assertEqual(len(root.findall(f".//{{{W}}}tblHeader")), 4)
@@ -64,14 +95,23 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(list(tables[-1].itertext())[-4:], ["未提供", "未提供", "1 场", "0 人"])
 
     def test_no_partial_file(self):
-        for bad in ("# 03", "第8–15天", "0 人", "先问清什么", "启动预算", "想办一次摄影练习，在哪里能看到活动流程？"):
+        for bad in (
+            "", "只有标题\n", "# 标题\n内容", "复盘\n中断\0", "复盘\n# 尾部缺正文",
+            "复盘\n##\n内容", "复盘\n### 三级\n内容", "复盘\n# 空章\n# 结束\n再问一句",
+            "复盘\n|条件|动作|\n|---|---|", "复盘\n|条件|动作|\n|---|---|\n|确认时间|",
+            "复盘\n|条件|动作|\n|---|---|\n|确认时间|  |", "复盘\n|条件|动作|\n|---|---|\n|确认时间|邀约",
+            "复盘\n|条件|动作|\n|---|错|\n|确认时间|邀约|", "复盘\n|单列|\n|---|\n|数据|",
+            "复盘\n|一|二|三|四|五|\n|---|---|---|---|---|\n|1|2|3|4|5|",
+            LEGACY_SAMPLE.replace("0 人", ""), LEGACY_SAMPLE.replace("先问清什么", ""),
+        ):
             with self.subTest(bad=bad):
-                self.md.write_text(SAMPLE.replace(bad, "\0" if bad == "启动预算" else ""), encoding="utf-8")
+                self.md.write_text(bad, encoding="utf-8")
                 with self.assertRaises(ValueError):
                     build(self.md.name)
                 self.assertFalse(self.md.with_suffix(".docx").exists())
 
     def test_preserves_previous_version(self):
+        self.md.write_text(LEGACY_SAMPLE, encoding="utf-8")
         doc = self.md.with_suffix(".docx")
         doc.write_bytes(b"original")
         with self.assertRaises(FileExistsError):
@@ -79,6 +119,7 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(doc.read_bytes(), b"original")
 
     def test_workspace_only(self):
+        self.md.write_text(LEGACY_SAMPLE, encoding="utf-8")
         with self.assertRaises(ValueError):
             build(str(self.md.resolve()))
         with self.assertRaises(ValueError):
