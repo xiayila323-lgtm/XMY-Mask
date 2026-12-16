@@ -1,6 +1,6 @@
 param(
     [ValidateSet('a','b')][string]$Pilot = 'a',
-    [ValidateSet('prepare','validate','inspect','skills','gateway','login','enroll','model-onboard','status','audit','schedule')][string]$Action = 'validate',
+    [ValidateSet('prepare','validate','inspect','skills','gateway','login','enroll','model-onboard','status','audit')][string]$Action = 'validate',
     [switch]$Experience,
     [string]$OpenClawEntry = (Join-Path $env:LOCALAPPDATA 'XMY-Mask\runtime-2026.11.8\node_modules\openclaw\openclaw.mjs'),
     [string]$WeixinPackage = (Join-Path $env:LOCALAPPDATA 'XMY-Mask\runtime-2026.11.8\node_modules\@tencent-weixin\openclaw-weixin'),
@@ -58,6 +58,7 @@ if ($Action -eq 'prepare') {
         $config.agents.entries.mask.workspace = $workspace
         $config.plugins.load.paths = @($WeixinPackage, (Join-Path $project 'plugins\xmy-mask-native'))
         if ($Experience) {
+            $config.plugins.entries.'xmy-mask-native'.config.routingSdkPath = Join-Path (Split-Path -Parent $OpenClawEntry) 'dist\plugin-sdk\routing.js'
             $config.plugins.entries.'xmy-mask-native'.config.proactive = @{directory=(Join-Path $state 'proactive');workspace=$workspace}
             $config.plugins.entries.'xmy-mask-native'.config.outputGuard = @{directory=(Join-Path $state 'private-output')}
             $config.agents.defaults.typingMode = 'instant'
@@ -120,7 +121,6 @@ $arguments = switch ($Action) {
     'model-onboard' { @('configure','--section','model') }
     'status' { @('channels','status','--probe') }
     'audit' { @('security','audit') }
-    'schedule' { @('gateway','call','cron.list','--params','{"includeDisabled":true}','--expect-url',"ws://127.0.0.1:$port",'--json') }
 }
 $names = @(
     'OPENCLAW_HOME','OPENCLAW_STATE_DIR','OPENCLAW_CONFIG_PATH','OPENCLAW_CONFIG_DIR',
@@ -134,34 +134,6 @@ try {
     $env:OPENCLAW_HOME = $state
     $env:OPENCLAW_STATE_DIR = $state
     $env:OPENCLAW_CONFIG_PATH = $configPath
-    if ($Action -eq 'schedule') {
-        if (!$Experience -or !$config.plugins.entries.'xmy-mask-native'.config.binding) {
-            throw 'This job requires an enrolled isolated experience profile.'
-        }
-        $json = & $nodePath $OpenClawEntry @arguments | Out-String
-        if ($LASTEXITCODE -ne 0) { throw 'Could not read the isolated scheduler.' }
-        $rows = $json | ConvertFrom-Json
-        $existingJobs = @($rows.jobs | Where-Object name -eq 'Mask proactive notifications')
-        if ($existingJobs.Count -ne 0) {
-            if ($existingJobs.Count -ne 1 -or !$existingJobs[0].enabled -or
-                $existingJobs[0].agentId -ne 'mask' -or $existingJobs[0].delivery.mode -ne 'none' -or
-                $existingJobs[0].failureAlert -ne $false) {
-                throw 'An existing notification job needs review in the isolated scheduler.'
-            }
-            Write-Output 'The isolated Mask notification job is already registered.'
-            return
-        }
-        $job = @{
-            name='Mask proactive notifications'; agentId='mask'; enabled=$true
-            schedule=@{kind='every';everyMs=60000}; sessionTarget='isolated'; wakeMode='now'
-            payload=@{
-                kind='command'; timeoutSeconds=90
-                argv=@($nodePath, (Join-Path $project 'scripts\run-mask-proactive.mjs'), $state, $OpenClawEntry)
-            }
-            delivery=@{mode='none'}; failureAlert=$false
-        } | ConvertTo-Json -Depth 10 -Compress
-        $arguments = @('gateway','call','cron.add','--params',$job,'--expect-url',"ws://127.0.0.1:$port",'--json')
-    }
     & $nodePath $OpenClawEntry @arguments
     if ($LASTEXITCODE -ne 0) { throw "OpenClaw pilot command exited with code $LASTEXITCODE" }
 } finally {

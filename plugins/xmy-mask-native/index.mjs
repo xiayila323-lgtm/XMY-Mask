@@ -12,6 +12,7 @@ import { createSharedWechatResolver, sharedWechatManagesAccount } from './weixin
 import { privateReporter, wechatOutputHook } from './weixin/output.mjs';
 import { createOfficialWechatTurn } from './weixin/official-turn.mjs';
 import { loadWechatRole, wechatToolBoundary } from './weixin/managed-turn.mjs';
+import { registerReminders } from './weixin/reminders.mjs';
 
 const channel = 'openclaw-weixin';
 const require = createRequire(import.meta.url);
@@ -157,7 +158,7 @@ function registerShared(api, config) {
     return resolve(current(), { accountId: context.accountId, fromUserId: raw, sessionKey: context.sessionKey });
   }
 
-  let stock, opc;
+  let stock, opc, renderWechatText;
   if (scoped && config.officialTransport === true) {
     // Keep the installed configuration and existing token source during the transition.
     if (config.columbus) opc = createOpcClient(config.columbus, () => readColumbusToken(stateDirectory));
@@ -166,6 +167,14 @@ function registerShared(api, config) {
       path.endsWith('openclaw-weixin') && path.includes('@tencent-weixin'));
     registerWechatBind(api, { sdk, stateDirectory, stockPackage, routingSdkPath: config.routingSdkPath, current });
     let markdownModule;
+    // Match Tencent's sendText filter before approving any exact-text delivery.
+    renderWechatText = async text => {
+      if (!stockPackage) return text;
+      markdownModule ??= import(pathToFileURL(join(stockPackage, 'dist/src/messaging/markdown-filter.js')));
+      const { StreamingMarkdownFilter } = await markdownModule;
+      const filter = new StreamingMarkdownFilter();
+      return filter.feed(text) + filter.flush();
+    };
     stock = createOfficialWechatTurn({
       stateDirectory, current, resolve,
       session: api.runtime.agent.session,
@@ -176,14 +185,7 @@ function registerShared(api, config) {
         readMedia: options => api.runtime.channel.media.readRemoteMediaBuffer(posterLookup
           ? { ...options, lookupFn: posterLookup } : options),
       },
-      async renderWechatText(text) {
-        // Match Tencent's sendText output. OpenClaw prepares media units separately.
-        if (!stockPackage) return text;
-        markdownModule ??= import(pathToFileURL(join(stockPackage, 'dist/src/messaging/markdown-filter.js')));
-        const { StreamingMarkdownFilter } = await markdownModule;
-        const filter = new StreamingMarkdownFilter();
-        return filter.feed(text) + filter.flush();
-      },
+      renderWechatText,
     });
     if (opc) {
       api.on('before_prompt_build', (_event, context) => {
@@ -216,6 +218,7 @@ function registerShared(api, config) {
     });
   }
 
+  if (config.proactive) registerReminders(api, resolve, renderWechatText);
   const names = ['xmy_mask_capabilities', 'xmy_mask_dispatch', 'xmy_mask_memory', 'xmy_mask_files'];
   if (config.proactive) names.push('xmy_mask_notifications');
   api.registerTool({ contextVersion: 2, create(context) {
@@ -354,6 +357,7 @@ export default {
       return;
     }
     registerLegacyHooks(api, config, () => true);
+    if (config.proactive && binding?.accountId && binding.peerId) registerReminders(api);
     const tools = companyTools(config, { binding });
     if (config.proactive && binding?.accountId && binding.peerId) tools.push(notificationTool(config.proactive, binding));
     for (const tool of tools) {

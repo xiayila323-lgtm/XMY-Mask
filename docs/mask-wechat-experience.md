@@ -27,11 +27,15 @@ Mask 插件通过原生钩子核验微信账号、真实发送者和原生会话
 
 完成通知需要个人工作区出现一份与登记时不同的可用文件。任务执行、成果核查、微信接口受理及手机收件各自留证。腾讯插件记录的会话上下文适用于已获准的接收者。上下文缺失时等该接收者再发消息，过期的提醒由调度记录关闭。
 
-## 历史独立试点运维
+从 0.2.12 起，设置了 `proactive` 的 Mask 通过 [OpenClaw 插件服务调度](https://docs.openclaw.ai/plugins/sdk-runtime/gateway-and-nodes)注册 `xmy-mask-reminders`。每分钟检查到期任务，插件停止时由 Gateway 取消调度。原有用户授权、免打扰、发送上限、任务、文件核验及送达状态仍在同一份 `proactive/proactive.sqlite`。共用 Gateway 时沿用已验证的业务身份，扫码不会自动开启主动提醒。
 
-在测试机上运行 `scripts/Mask-WeChat.ps1 -Experience -Pilot a -Action prepare` 生成独立配置。按现有试点流程，使用已批准的试点账号完成 `login` 和 `enroll`，再执行 `validate`、`gateway` 和 `schedule`。[现有微信试点](native-mask.md)
+发送使用 [OpenClaw 消息投递接口](https://docs.openclaw.ai/plugins/sdk-channel-outbound)，由腾讯原版插件发送。该调用在 OpenClaw 2026.11.8 设为 `skipQueue: true`，只使用已有的 Mask 持久任务记录，避免第二份队列在一次性授权失效后重放。升级 OpenClaw 时需复测该参数、发送前检查和回执。通过 `xmy_mask_notifications` 的 `status` 查看本人任务状态。状态为 `unconfirmed` 时先核实是否收件，不自动补发。诊断见 `outputGuard.directory` 下的 `mask-exceptions.jsonl`，默认目录为状态目录下的 `private-output`。
 
-对已有试点重复运行 `prepare` 可选回官方插件，保留现有账号和会话。定时调度使用 `delivery.mode = none` 和 `failureAlert = false`，由主动服务向对应主理人发通知。任务执行状态可以在原生调度的运行记录查看，详细异常留在受限本地运行目录的 `private-output/mask-exceptions.jsonl`。
+## 旧版切换与试点运维
+
+1. 在准备升级的测试实例核对旧定时任务。仅当名称为 `Mask proactive notifications` 且命令指向本实例旧版 `scripts/run-mask-proactive.mjs` 时，在切换前暂停这一项并等待本次执行完成。没有该任务就跳过。保留其他任务、旧版本目录及用户数据。更新代码不会自动修改已部署的任务。
+2. 核对 `routingSdkPath` 指向当前 OpenClaw 的 `dist/plugin-sdk/routing.js`，同目录有 `channel-outbound.js`。按既有方式更新完整 Mask 插件并确认服务已加载。新版本无需另行注册命令任务。验证本人提醒只到达一次、未生成文件不通知，核对原有提醒和偏好。回退时先确认新服务已停止，再恢复旧插件和先前已启用的旧任务。
+3. 历史独立试点可在测试机使用 `scripts/Mask-WeChat.ps1 -Experience -Pilot a -Action prepare` 生成配置，沿用 `login`、`enroll`、`validate`、`gateway` 流程。[现有微信试点](native-mask.md)
 
 ## 2026-12-01 测试机记录
 

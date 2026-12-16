@@ -26,11 +26,14 @@ test('only the exact enrolled WeChat account and peer may enter a dedicated Mask
 
 test('native Gateway can apply an action policy to the WeChat reminder tool', () => {
   const tools = new Map();
+  const services = [];
   maskPlugin.register({
     pluginConfig: { binding, proactive: {} },
     on() {},
+    registerService(service) { services.push(service); },
     registerTool(factory, { name }) { tools.set(name, factory(authorizedTool)); },
   });
+  assert.deepEqual(services.map(service => service.id), ['xmy-mask-reminders']);
   const { required, properties: { action } } = tools.get('xmy_mask_notifications').parameters;
   assert.ok(required.includes('action'));
   assert.equal(action.type, 'string');

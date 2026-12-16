@@ -148,17 +148,38 @@ export function openSharedProactive(stateDirectory, settings, binding) {
   return openProactive(directory, binding, workspace);
 }
 
-export function openProactive(directory, binding, workspace) {
-  if (!binding?.accountId || !binding.peerId) throw new Error('A verified direct binding is required');
-  let identity = [binding.accountId, binding.peerId];
-  const shared = Object.hasOwn(binding, 'bindingVersion');
-  if (shared) {
-    if (!identifier(binding.principalId) || !identifier(binding.bindingVersion)) {
-      throw new Error('A verified principal and binding version are required');
-    }
-    identity = [binding.principalId, binding.accountId, binding.peerId, binding.bindingVersion];
+function ownerKey(binding) {
+  const peer = binding.peerId ?? binding.fromUserId;
+  if (!binding.accountId || !peer) throw new Error('A verified direct binding is required');
+  if (!Object.hasOwn(binding, 'bindingVersion')) return hash([binding.accountId, peer]);
+  if (!identifier(binding.principalId) || !identifier(binding.bindingVersion)) {
+    throw new Error('A verified principal and binding version are required');
   }
-  const owner = hash(identity);
+  return hash([binding.principalId, binding.accountId, peer, binding.bindingVersion]);
+}
+
+// A service tick must not create workspaces or open a store per idle account.
+// claim() still rechecks the due time, preferences and ownership transactionally.
+export function dueReminderOwners(state, now) {
+  const directory = join(stateRoot(state), 'proactive');
+  if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory() || relative(directory, realpathSync(directory))) return;
+  const filename = checkedDatabaseFile(directory);
+  if (!lstatSync(filename, { throwIfNoEntry: false })) return;
+  const db = new DatabaseSync(filename, { readOnly: true });
+  try {
+    const rows = db.prepare(`SELECT DISTINCT owner FROM notifications
+      WHERE (status='pending' AND due<=?) OR (status='sending' AND claimed<=?)`).all(now, now - hour);
+    const due = new Set(rows.map(row => row.owner));
+    if (due.size) return binding => due.has(ownerKey(binding));
+  } finally {
+    db.close();
+  }
+}
+
+export function openProactive(directory, binding, workspace) {
+  if (!binding?.peerId) throw new Error('A verified direct binding is required');
+  const owner = ownerKey(binding);
+  const shared = Object.hasOwn(binding, 'bindingVersion');
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const home = realpathSync(workspace);
   const db = new DatabaseSync(join(directory, 'proactive.sqlite'));
