@@ -98,7 +98,7 @@ const failure = (code, reply) => result({ delivery: 'not_submitted', code, reply
 export function createOfficeTool({ pluginDir, workspace, submit }) {
   return {
     name: 'xmy_mask_office', label: '制作并发送办公文件',
-    description: '在本人工作区新建并发送可编辑的 PowerPoint、Word、Excel 或 PDF、CSV、Markdown、TXT 文件到当前微信。按需求写完整内容，每份文件调用一次。submitted 后不要重复发送，全部提交后用 NO_REPLY 结束。',
+    description: '在本人工作区新建并发送可编辑的 PowerPoint、Word、Excel 或 PDF、CSV、Markdown、TXT 文件到当前微信。按需求写完整内容，每份文件调用一次。submitted 后不要重复发送，仅在文件全部提交且没有待答问题时用 NO_REPLY 结束。',
     parameters,
     async execute(_id, input, signal) {
       const reason = validate(input);

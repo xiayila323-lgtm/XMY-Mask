@@ -105,38 +105,21 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     })];
   }
 
-  async function deliverOpcResult(result, owner, context, assertCurrent, signal) {
+  // Mask writes the final answer. Only original files use the live WeChat delivery handle.
+  async function deliverOpcMedia(result, owner, context, assertCurrent, signal) {
     const media = [
       ...(result.mediaUrls ?? []).map(url => ({ url, image: true })),
       ...(result.files ?? []),
     ];
     const mediaAvailable = media.length;
-    const text = result.reply?.replace(/^[\t ]*MEDIA:[^\n]*(?:\n|$)/gmu, '').trim();
-    const unavailable = {
-      delivery: 'unavailable', mediaAvailable, mediaSubmitted: 0,
-      reply: [text, mediaAvailable ? '附件无法从当前会话提交。' : '当前会话无法直接提交结果。'].filter(Boolean).join('\n\n'),
-    };
+    if (!mediaAvailable) return {};
+    const unavailable = { mediaAvailable, mediaSubmitted: 0, mediaNotice: '附件无法从当前会话提交。' };
     if (!opc || !trustedDelivery(owner, context)) return unavailable;
-    let attempted = false;
     let mediaSubmitted = 0;
 
     function check() {
       signal?.throwIfAborted();
       assertCurrent();
-    }
-
-    async function send(payload) {
-      check();
-      attempted = true;
-      try {
-        await context.delivery.send(payload);
-        return true;
-      } catch (error) {
-        if (!payload.mediaUrl) throw error;
-        check();
-        logException(report, 'opc-delivery', error);
-        return false;
-      }
     }
 
     async function stage(item) {
@@ -169,7 +152,7 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
       check();
       const workspace = nativeSessionWorkspace(current(context), stateDirectory, owner.sessionKey);
       if (!hasWorkspace(await sessionEntry(owner.sessionKey), workspace)) return unavailable;
-      if (text) await send({ text });
+      check();
       let unreadable = 0;
       let unconfirmed = 0;
       // Keep downloads moving while WeChat sends each original in provider order.
@@ -186,9 +169,15 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
         for (const entry of staged) {
           const mediaUrl = await entry.promise;
           check();
-          if (!mediaUrl) unreadable++;
-          else if (await send({ mediaUrl })) mediaSubmitted++;
-          else unconfirmed++;
+          if (!mediaUrl) { unreadable++; continue; }
+          try {
+            await context.delivery.send({ mediaUrl });
+            mediaSubmitted++;
+          } catch (error) {
+            check();
+            logException(report, 'opc-delivery', error);
+            unconfirmed++;
+          }
         }
       } finally {
         finished = true;
@@ -198,12 +187,11 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
         unreadable ? '有 ' + unreadable + ' 个附件暂时无法读取，可以稍后再试。' : '',
         unconfirmed ? '有 ' + unconfirmed + ' 个附件的微信发送未能确认。' : '',
       ].filter(Boolean).join('\n');
-      if (notices) await send({ text: notices });
-      return attempted ? { delivery: 'submitted', mediaAvailable, mediaSubmitted } : unavailable;
+      return { mediaAvailable, mediaSubmitted, ...(notices && { mediaNotice: notices }) };
     } catch (error) {
+      check();
       logException(report, 'opc-delivery', error);
-      if (!attempted) return unavailable;
-      return { delivery: 'unconfirmed', mediaAvailable, mediaSubmitted, reply: '已尝试把结果发到当前微信，暂时无法确认收件。' };
+      return { mediaAvailable, mediaSubmitted, mediaNotice: '附件提交未完成，请先核对微信收件。' };
     }
   }
 
@@ -342,5 +330,5 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     }
   }
 
-  return { reply, memoryOwner, officeTools, deliverOpcResult, normalizeReplyMedia, sending, sent: reminders.sent };
+  return { reply, memoryOwner, officeTools, deliverOpcMedia, normalizeReplyMedia, sending, sent: reminders.sent };
 }

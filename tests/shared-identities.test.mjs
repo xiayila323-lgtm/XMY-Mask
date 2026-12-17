@@ -174,7 +174,7 @@ test('the shared plugin preserves other agents and the separate legacy Mask bind
   assert.equal(factory.create({ ...context, messageChannel: 'webchat' }), null);
 });
 
-test('a paired WeChat session can discover and dispatch OPC employees without a business binding', async t => {
+test('OPC returns source material to Mask and only original attachments go straight to the paired WeChat', async t => {
   const { cfg, stateDirectory } = setup(t, { managedAccountIds: [a.accountId, b.accountId] });
   const routingSdkPath = join(stateDirectory, 'routing.cjs');
   writeFileSync(routingSdkPath, [
@@ -205,6 +205,9 @@ test('a paired WeChat session can discover and dispatch OPC employees without a 
   const calls = [];
   const followUp = '这两个地方能放在同一个团里吗？';
   const resultText = '三亚和万宁五日同游。';
+  const refined = '长沙出发，暑假云南亲子团，人均 5000 左右';
+  const question = '小朋友几岁？';
+  const guide = '哥伦布数字员工 · 使用指南\n请填写出发地、目的地、人数、人均预算。';
   const sources = ['https://poster.example.invalid/a.png', 'https://poster.example.invalid/b.png', 'https://poster.example.invalid/c.png'];
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     const { origin, pathname } = new URL(url);
@@ -221,7 +224,14 @@ test('a paired WeChat session can discover and dispatch OPC employees without a 
     assert.equal(init.method, 'POST');
     const body = JSON.parse(init.body);
     calls.push(body);
+    if (body.message === refined) {
+      const pending = 'event: workflow_pending_input\ndata: ' + JSON.stringify({ question }) + '\n\n';
+      return new Response(pending + 'event: done\ndata: {"ok":true}\n\n', { headers: { 'content-type': 'text/event-stream' } });
+    }
     const content = body.app_id === apps[1].id ? { content: '晚风吹过湘江。' } :
+      body.message === '只要海报' ? { media: [{ type: 'image', url: sources[0] }] } :
+      body.message === '查明细' ? { content: '云南六日，4980 元。\n' + sources[0] + '\nfixture-token', media: [{ type: 'image', url: sources[0] }] } :
+      body.message === '周边有什么好玩的？' ? { content: guide + '\nMEDIA:https://example.invalid/not-an-attachment' } :
       body.message === followUp ? { content: resultText, media: sources.map(url => ({ type: 'image', url })) } : undefined;
     const summary = content ? 'event: final_summary\ndata: ' + JSON.stringify({ message_id: 'final', ...content }) + '\n\n' : '';
     return new Response(summary + 'event: done\ndata: {"ok":true}\n\n', { headers: { 'content-type': 'text/event-stream' } });
@@ -290,7 +300,7 @@ test('a paired WeChat session can discover and dispatch OPC employees without a 
   assert.deepEqual(requests, []);
   // Before the model decides whether it needs a remote service, no catalog or login calls.
   for (const prompt of ['朋友圈发了两周没人咨询，哪儿有问题？', '客户说“查个云南团”，我怎么回？',
-    '只有周末有空', '帮我做90天事业规划', '整理会议纪要', query]) {
+    '只有周末有空', '帮我做90天事业规划', '整理会议纪要', '帮我找一下云南的产品', '这个产品周边有什么好玩的？', query]) {
     const data = await promptHook.handler({ prompt }, promptContext);
     assert.deepEqual(requests, []);
     assert.equal(data.prependContext, undefined);
@@ -300,6 +310,10 @@ test('a paired WeChat session can discover and dispatch OPC employees without a 
     assert.doesNotMatch(data.appendSystemContext + catalog.description, /90\s*天/u);
     assert.match(data.appendSystemContext, /xmy_mask_capabilities/u);
     assert.match(data.appendSystemContext, /xmy_mask_dispatch/u);
+    assert.match(data.appendSystemContext, /先问.*等.*补充/u);
+    assert.match(data.appendSystemContext, /周边.*自己/u);
+    assert.match(data.appendSystemContext, /sourceText/u);
+    assert.doesNotMatch(data.appendSystemContext, /NO_REPLY/u);
     assert.doesNotMatch(data.appendSystemContext, /columbus\.travel-products|app_[a-z0-9]+/iu);
   }
   writeFileSync(join(stateDirectory, '.env'), 'XMY_MASK_OPC_TOKEN=fixture-token\n');
@@ -333,31 +347,39 @@ test('a paired WeChat session can discover and dispatch OPC employees without a 
   assert.equal(calls.length, 2);
 
   const copy = '帮我写一句湘江散步的文案。';
-  assert.equal((await execute({ capabilityId: 'opc/app_copy', query: copy })).delivery, 'submitted');
+  assert.deepEqual(await execute({ capabilityId: 'opc/app_copy', query: copy }),
+    { action: 'completed', sourceText: '晚风吹过湘江。' });
   assert.deepEqual(calls.at(-1), { app_id: apps[1].id, message: copy });
-  assert.deepEqual(delivery, [{ text: '晚风吹过湘江。' }]);
-  delivery.length = 0;
+  assert.deepEqual(await execute({ capabilityId, query: refined }), { action: 'needs_input', sourceText: question });
+  assert.deepEqual(calls.at(-1), { app_id: apps[0].id, message: refined });
+  // Even a mistaken tool call returning onboarding text must not bypass Mask.
+  assert.deepEqual(await execute({ capabilityId, query: '周边有什么好玩的？' }), { action: 'completed', sourceText: guide });
+  assert.deepEqual(delivery, []);
   const result = await execute({ capabilityId, query: followUp });
-  assert.equal(result.delivery, 'submitted');
-  assert.equal(result.mediaAvailable, 3);
-  assert.equal(result.mediaSubmitted, 3);
-  assert.equal('mediaUrls' in result, false);
-  assert.deepEqual(delivery[0], { text: resultText });
-  const posters = delivery.slice(1);
-  assert.deepEqual(posters.map(({ mediaUrl }) => dirname(mediaUrl)), [workspace, workspace, workspace]);
-  assert.deepEqual(posters.map(({ mediaUrl }) => readFileSync(mediaUrl, 'utf8')), sources);
+  assert.deepEqual(result, { action: 'completed', sourceText: resultText, mediaAvailable: 3, mediaSubmitted: 3 });
+  assert.deepEqual(delivery.map(({ mediaUrl }) => dirname(mediaUrl)), [workspace, workspace, workspace]);
+  assert.deepEqual(delivery.map(({ mediaUrl }) => readFileSync(mediaUrl, 'utf8')), sources);
   assert.equal(calls.at(-1).message, followUp);
   assert.equal(factory.create({ ...context, deliveryContext: { ...context.deliveryContext, to: a.fromUserId } }), null);
 
   delivery.length = 0;
   rejectedPoster = sources[1];
   const partial = await execute({ capabilityId, query: followUp });
-  assert.equal(partial.delivery, 'submitted');
+  assert.equal(partial.sourceText, resultText);
   assert.equal(partial.mediaAvailable, 3);
   assert.equal(partial.mediaSubmitted, 2);
   assert.deepEqual(delivery.filter(item => item.mediaUrl).map(item => readFileSync(item.mediaUrl, 'utf8')), [sources[0], sources[2]]);
-  assert.match(delivery.at(-1).text, /1 个附件.*发送/u);
+  assert.match(partial.mediaNotice, /1 个附件.*发送/u);
+  assert.equal(delivery.length, 2);
 
+  delivery.length = 0;
+  const mediaOnly = await execute({ capabilityId, query: '只要海报' });
+  assert.deepEqual(mediaOnly, { action: 'completed', mediaAvailable: 1, mediaSubmitted: 1 });
+  const details = await execute({ capabilityId, query: '查明细' });
+  assert.match(details.sourceText, /云南六日，4980 元/u);
+  assert.doesNotMatch(JSON.stringify(details), /poster\.example|fixture-token|mediaUrl/u);
+  assert.equal(delivery.length, 2);
+  assert.ok(delivery.every(item => item.mediaUrl && !item.text));
 });
 
 test('an invalid snapshot cannot reserve historical ownership of an unused session', t => {

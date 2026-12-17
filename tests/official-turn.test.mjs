@@ -72,14 +72,14 @@ function fixture(renderWechatText, { opc, report, resolve = () => undefined } = 
       } },
     };
     const owner = hooks.memoryOwner(context);
-    return hooks.deliverOpcResult(result, owner, { ...context, ...overrides }, () => {
+    return hooks.deliverOpcMedia(result, owner, { ...context, ...overrides }, () => {
       assert.equal(hooks.memoryOwner(context)?.sessionKey, context.sessionKey);
     });
   };
   return {hooks,state,cfg,saved,replies,incoming,deliver,edits:()=>edits};
 }
 
-test('the native model gets every original query and OPC results return to the originating WeChat session', async () => {
+test('Mask receives every original query and OPC attachments stay in the originating WeChat session', async () => {
   const body = '帮我找个长沙出发的云南亲子团，人均 5000 左右';
   const posterQuery = '我想要陕西的旅游海报产品';
   const resultText = '云南亲子团，1 月 18 日出发，4980 元。';
@@ -108,9 +108,9 @@ test('the native model gets every original query and OPC results return to the o
   assert.deepEqual(downloads, []);
   assert.equal(f.replies.size, 0);
   const result = { action: 'completed', reply: resultText, mediaUrls: [poster] };
-  assert.deepEqual(await f.deliver('one', result), { delivery:'submitted', mediaAvailable:1, mediaSubmitted:1 });
-  const [reply, media] = f.replies.get('one');
-  assert.deepEqual(reply, { text: resultText });
+  assert.deepEqual(await f.deliver('one', result), { mediaAvailable:1, mediaSubmitted:1 });
+  const [media] = f.replies.get('one');
+  assert.equal(f.replies.get('one').length, 1);
   const sessionKey = key('one', 'peer-one');
   assert.equal(dirname(media.mediaUrl), f.saved.get(sessionKey).spawnedCwd);
   assert.deepEqual(readFileSync(media.mediaUrl), image);
@@ -119,10 +119,10 @@ test('the native model gets every original query and OPC results return to the o
   assert.deepEqual(await f.hooks.sending({ ...outbound, to: 'peer-two' }, { channelId: channel, accountId: 'two' }), { cancel: true });
   assert.equal(f.replies.has('two'), false);
   assert.equal(await f.incoming('two', { Body: posterQuery }), undefined);
-  assert.equal((await f.deliver('two', result)).delivery, 'submitted');
+  assert.equal((await f.deliver('two', result)).mediaSubmitted, 1);
   assert.deepEqual(downloads, [poster, poster]);
-  const [secondReply, secondMedia] = f.replies.get('two');
-  assert.deepEqual(secondReply, { text: resultText });
+  const [secondMedia] = f.replies.get('two');
+  assert.equal(f.replies.get('two').length, 1);
   const secondSessionKey = key('two', 'peer-two');
   assert.equal(dirname(secondMedia.mediaUrl), f.saved.get(secondSessionKey).spawnedCwd);
   assert.notEqual(dirname(secondMedia.mediaUrl), dirname(media.mediaUrl));
@@ -146,9 +146,12 @@ test('OPC document attachments retain office extensions and bytes without trusti
     { ...file, url: 'file:///tmp/confidential' }, { ...file, url: 'https://user:secret@example.invalid/a' },
   ] };
   const mismatch = await f.deliver('one', result, {deliveryContext:{ channel, accountId:'two', to:'peer-two' }});
-  assert.equal(mismatch.delivery, 'unavailable');
+  assert.equal(mismatch.mediaSubmitted, 0);
+  assert.match(mismatch.mediaNotice, /无法.*提交/u);
   assert.equal(called.length, 0);
-  assert.deepEqual(await f.deliver('one', result), { delivery: 'submitted', mediaAvailable:4, mediaSubmitted:2 });
+  const receipt = await f.deliver('one', result);
+  assert.equal(receipt.mediaAvailable, 4);
+  assert.equal(receipt.mediaSubmitted, 2);
   assert.equal(called.length, 2);
   for (const request of called) {
     assert.equal(request.url, remote);
@@ -156,10 +159,11 @@ test('OPC document attachments retain office extensions and bytes without trusti
     assert.equal(request.maxBytes, undefined, 'respect OpenClaw media size handling');
     assert.equal(request.timeoutMs, undefined, 'keep the native download timeout');
   }
-  const [doc, pdf, notice] = f.replies.get('one');
+  const [doc, pdf] = f.replies.get('one');
+  assert.equal(f.replies.get('one').length, 2);
   assert.match(doc.mediaUrl, /opc-[a-f0-9-]+\.docx$/u);
   assert.match(pdf.mediaUrl, /opc-[a-f0-9-]+\.pdf$/u);
-  assert.match(notice.text, /2 个附件.*无法读取/u);
+  assert.match(receipt.mediaNotice, /2 个附件.*无法读取/u);
   assert.equal(dirname(doc.mediaUrl), f.saved.get(key('one', 'peer-one')).spawnedCwd);
   assert.deepEqual(readFileSync(doc.mediaUrl), contents);
   assert.equal(f.replies.has('two'),false);
@@ -183,12 +187,13 @@ test('OPC rejects login pages and JSON errors without dropping valid documents',
   await f.incoming('one');
   const files = samples.map((_, i) => ({ url: 'https://cdn.example.invalid/' + i, name: '稿件.pdf', mime: 'application/pdf' }));
   const result = await f.deliver('one', { reply: '请查收', files });
-  assert.deepEqual(result, { delivery: 'submitted', mediaAvailable: 6, mediaSubmitted: 1 });
-  const [body, pdf, notice] = f.replies.get('one');
-  assert.equal(body.text, '请查收');
+  assert.equal(result.mediaAvailable, 6);
+  assert.equal(result.mediaSubmitted, 1);
+  const [pdf] = f.replies.get('one');
+  assert.equal(f.replies.get('one').length, 1);
   assert.match(pdf.mediaUrl, /\.pdf$/u);
   assert.deepEqual(readFileSync(pdf.mediaUrl), Buffer.from(samples.at(-1)[1]));
-  assert.match(notice.text, /5 个附件.*无法读取/u);
+  assert.match(result.mediaNotice, /5 个附件.*无法读取/u);
 });
 
 test('OPC media download errors exclude signed URLs from diagnostics and WeChat', async () => {
@@ -216,7 +221,7 @@ test('dynamically refreshed OPC credentials stay out of WeChat replies and diagn
   assert.ok(diagnostics.length && !JSON.stringify(diagnostics).includes(secret));
 });
 
-test('the requested Sanya and Wanning itinerary sends text and all seven posters in one WeChat turn', async () => {
+test('seven posters are delivered in one WeChat turn without forwarding the raw itinerary', async () => {
   const query = '我想要三亚和万宁都去的行程';
   const reply = '三亚加万宁双地行程，可查询团期。';
   const urls = Array.from({ length: 7 }, (_, index) => 'https://cdn.example.invalid/poster-' + (index + 1) + '.png');
@@ -247,7 +252,7 @@ test('the requested Sanya and Wanning itinerary sends text and all seven posters
       pending.then(() => false),
     ]);
     assert.equal(beganBeforeCompletion, true);
-    assert.deepEqual(f.replies.get('one'), [{ text: reply }]);
+    assert.equal(f.replies.size, 0);
     assert.deepEqual(downloads.slice(0, 4), urls.slice(0, 4));
     let timer;
     try {
@@ -256,14 +261,14 @@ test('the requested Sanya and Wanning itinerary sends text and all seven posters
         new Promise(resolve => { timer = setTimeout(() => resolve(false), 1_000); }),
       ]);
       assert.equal(started, true, 'download the fifth poster while the first two are still pending');
-      assert.deepEqual(f.replies.get('one'), [{ text: reply }]);
+      assert.equal(f.replies.size, 0);
     } finally {
       clearTimeout(timer);
     }
     second.resolve(image('2'));
     first.resolve(image('1'));
-    assert.deepEqual(await pending, { delivery: 'submitted', mediaAvailable: 7, mediaSubmitted: 7 });
-    const [, ...posters] = f.replies.get('one');
+    assert.deepEqual(await pending, { mediaAvailable: 7, mediaSubmitted: 7 });
+    const posters = f.replies.get('one');
     assert.deepEqual(downloads, urls);
     assert.ok(posters.every(item => Object.keys(item).length === 1 && item.mediaUrl.endsWith('.png')));
     assert.deepEqual(posters.map(item => readFileSync(item.mediaUrl)), ['1', '2', '3', '4', '5', '6', '7'].map(label => image(label).buffer));
