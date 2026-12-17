@@ -96,6 +96,10 @@ async function begin() {
   show('busy', '正在生成二维码', '正在向微信申请本次连接的专属二维码', '请保持页面打开');
   try {
     const reply = await fetch(endpoint, { method: 'POST', headers, signal: controller.signal, redirect: 'error' });
+    if (reply.status === 403) {
+      show('warning', '取码请求被拒绝', '请从原来的扫码入口重新打开页面。如仍有问题，请联系管理员。', '', '重新生成二维码');
+      return;
+    }
     if (!reply.ok || !reply.headers.get('content-type')?.startsWith('text/event-stream')) throw Error();
     for await (const { event, value } of events(reply.body)) {
       if (event === 'qr') displayQr(value);
@@ -104,7 +108,7 @@ async function begin() {
     throw Error();
   } catch {
     if (ticket || connecting) uncertain();
-    else show('warning', '暂时无法取码', '请检查本机 Mask 是否在线，稍后再试。', '', '重新生成二维码');
+    else show('warning', '暂时无法取码', '请稍后重新生成二维码。如仍有问题，请联系管理员。', '', '重新生成二维码');
   } finally {
     ticket = null;
     attempt = null;

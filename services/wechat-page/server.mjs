@@ -46,8 +46,13 @@ function localConfig() {
   return { gatewayUrl: 'http://127.0.0.1:' + gateway.port, token: gateway.auth.token, renderQr: localRenderer(plugin) };
 }
 
-export function createWechatPage({ gatewayUrl, token, renderQr } = localConfig()) {
+export function createWechatPage({ gatewayUrl, token, renderQr,
+  publicOrigin = process.env.MASK_WECHAT_PAGE_ORIGIN || '' } = localConfig()) {
   if (!/^http:\/\/127\.0\.0\.1:\d+$/u.test(gatewayUrl)) throw Error('Expected a loopback gateway');
+  const publicUrl = publicOrigin ? new URL(publicOrigin) : null;
+  if (publicUrl && (publicUrl.protocol !== 'https:' || publicUrl.origin !== publicOrigin)) {
+    throw Error('Expected an HTTPS public origin without path or credentials');
+  }
   const endpoint = gatewayUrl + bindPath;
   const tickets = new Map();
   const auth = { Authorization: 'Bearer ' + token };
@@ -111,19 +116,23 @@ export function createWechatPage({ gatewayUrl, token, renderQr } = localConfig()
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-    const host = '127.0.0.1:' + req.socket.localPort;
-    if (req.headers.host !== host) return end(res, 403);
+    // The TLS proxy preserves Host and Origin and overwrites X-Forwarded-Proto.
+    const localHost = '127.0.0.1:' + req.socket.localPort;
+    const local = req.headers.host === localHost;
+    if (!local && (!publicUrl || req.headers.host !== publicUrl.host ||
+        req.headers['x-forwarded-proto'] !== 'https')) return end(res, 403);
+    const origin = local ? 'http://' + localHost : publicOrigin;
     const asset = assets.get(req.url);
     if (asset && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': asset.type + '; charset=utf-8' });
       return res.end(asset.body);
     }
-    if (req.headers['x-mask-page'] !== '1' || (req.headers.origin && req.headers.origin !== 'http://' + host)) return end(res, 403);
+    if (req.headers['x-mask-page'] !== '1' || (req.headers.origin && req.headers.origin !== origin)) return end(res, 403);
     if (req.url === bindPath && req.method === 'HEAD') {
       const reply = await fetch(endpoint, { method: 'HEAD', headers: auth, redirect: 'error', signal: AbortSignal.timeout(30000) });
       return end(res, reply.status === 204 ? 204 : 503);
     }
-    if (req.method !== 'POST' || req.headers.origin !== 'http://' + host) return end(res, 403);
+    if (req.method !== 'POST' || req.headers.origin !== origin) return end(res, 403);
     if (req.url === bindPath + '/verify') return verify(req, res);
     if (req.url !== bindPath) return end(res, 404);
     if (req.headers['transfer-encoding'] || Number(req.headers['content-length'] || 0) !== 0) return end(res, 400);

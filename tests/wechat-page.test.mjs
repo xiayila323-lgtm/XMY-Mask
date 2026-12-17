@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { createServer } from 'node:http';
+import { createServer, request as forward } from 'node:http';
 import { test } from 'node:test';
 import { bindPath, createWechatBindHandler } from '../plugins/xmy-mask-native/weixin/qr-http.mjs';
 import { createWechatPage } from '../services/wechat-page/server.mjs';
@@ -16,7 +16,9 @@ async function listen(t, server) {
   return 'http://127.0.0.1:' + server.address().port;
 }
 
-async function fixture(t) {
+const publicOrigin = 'https://msk.xmy.club';
+
+async function fixture(t, { publish = false, proxy = false } = {}) {
   const pending = new Map(), checks = [];
   const token = 'fixture-secret-' + randomUUID();
   // Exercise the actual binding protocol, replacing only Tencent login and account registration.
@@ -39,13 +41,27 @@ async function fixture(t) {
     return handler(req, res);
   }));
   const images = new Map();
-  const origin = await listen(t, createWechatPage({ gatewayUrl, token, renderQr(text) {
+  const local = await listen(t, createWechatPage({ gatewayUrl, token, publicOrigin: publish ? publicOrigin : '', renderQr(text) {
     const image = 'data:image/png;base64,' + Buffer.from(randomUUID()).toString('base64');
     images.set(image, pending.get(text));
     return image;
   } }));
+  // Simulate the HTTPS terminator on loopback. No request goes to the public domain.
+  const target = proxy ? await listen(t, createServer((req, res) => {
+    const { 'test-host': host = 'msk.xmy.club', 'test-proto': scheme = 'https', ...rest } = req.headers;
+    const upstream = forward(local + req.url, {
+      method: req.method, headers: { ...rest, host, 'x-forwarded-proto': scheme },
+    }, reply => {
+      res.writeHead(reply.statusCode, reply.headers);
+      reply.pipe(res);
+    });
+    upstream.on('error', () => res.destroy());
+    res.on('close', () => upstream.destroy());
+    req.pipe(upstream);
+  })) : local;
+  const origin = proxy ? publicOrigin : local;
   const headers = { origin, 'X-Mask-Page': '1' };
-  const request = (path, init) => fetch(origin + path, { method: 'POST', headers, signal: t.signal, ...init });
+  const request = (path, init) => fetch(target + path, { method: 'POST', headers, signal: t.signal, ...init });
   const verify = (ticket, code) => request(bindPath + '/verify', {
     headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ ticket, code }),
   });
@@ -77,8 +93,45 @@ async function fixture(t) {
     const expect = async status => assert.deepEqual(await next('status'), { status });
     return { ticket, image, ...images.get(image), expect, cancel: () => reader.cancel() };
   }
-  return { open, request, verify, pending, checks, origin };
+  return { open, request, verify, pending, checks, origin, local };
 }
+
+test('only a configured HTTPS origin can use the public page, never a forwarded host hint', options, async t => {
+  const disabled = await fixture(t, { proxy: true });
+  assert.equal((await disabled.request('/', { method: 'GET' })).status, 403);
+  assert.equal((await disabled.request(bindPath, { headers: {
+    origin: publicOrigin, 'X-Mask-Page': '1', 'X-Forwarded-Host': '127.0.0.1',
+  } })).status, 403);
+  assert.equal(disabled.pending.size, 0);
+  const { request, pending, local } = await fixture(t, { publish: true, proxy: true });
+  const pageHeaders = { 'X-Mask-Page': '1' };
+  assert.equal((await request('/', { method: 'GET', headers: { 'test-host': 'elsewhere.invalid' } })).status, 403);
+  for (const asset of ['/', '/page.css', '/page.mjs', '/events.mjs']) {
+    const reply = await request(asset, { method: 'GET' });
+    assert.equal(reply.status, 200);
+    assert.doesNotMatch(await reply.text(), privateFields);
+  }
+  assert.equal((await request(bindPath, { method: 'HEAD', headers: pageHeaders })).status, 204);
+  for (const headers of [
+    pageHeaders, { origin: publicOrigin }, { ...pageHeaders, origin: local }, { ...pageHeaders, origin: 'null' },
+    { ...pageHeaders, origin: 'http://msk.xmy.club' },
+    { ...pageHeaders, origin: 'https://msk.xmy.club.invalid' },
+    { ...pageHeaders, origin: publicOrigin, 'test-proto': 'http' },
+    { ...pageHeaders, origin: publicOrigin, 'test-host': 'elsewhere.invalid', 'X-Forwarded-Host': 'msk.xmy.club' },
+  ]) {
+    assert.equal((await request(bindPath, { headers })).status, 403);
+  }
+  assert.equal((await fetch(local + bindPath, { method: 'POST', headers: { ...pageHeaders, origin: publicOrigin } })).status, 403);
+  assert.equal((await fetch(local + bindPath, { method: 'POST', headers: { ...pageHeaders, origin: local }, body: '{}' })).status, 400);
+  assert.equal((await fetch(local + bindPath, { method: 'HEAD', headers: pageHeaders })).status, 204);
+  assert.equal(pending.size, 0);
+});
+
+test('bad public origins stop startup before serving requests', () => {
+  for (const origin of ['http://msk.xmy.club', publicOrigin + '/path', 'https://user@msk.xmy.club', publicOrigin + '?q=1']) {
+    assert.throws(() => createWechatPage({ gatewayUrl: 'http://127.0.0.1:18789', publicOrigin: origin }));
+  }
+});
 
 test('loading the page and rejecting foreign origins or arbitrary paths never starts login', options, async t => {
   const { request, origin, pending } = await fixture(t);
@@ -93,14 +146,26 @@ test('loading the page and rejecting foreign origins or arbitrary paths never st
   assert.equal(pending.size, 0);
 });
 
-test('two tabs verify in reverse order, keep leading zeroes and retire terminal tickets', options, async t => {
-  const { open, verify, checks } = await fixture(t);
+for (const proxy of [false, true]) {
+  test(`two ${proxy ? 'public' : 'local'} tabs verify in reverse order and retire tickets`, options, async t => {
+    await checkConcurrentTabs(t, proxy);
+  });
+}
+
+async function checkConcurrentTabs(t, proxy) {
+  const { open, verify, checks, request } = await fixture(t, { publish: proxy, proxy });
   const [a, b] = await Promise.all([open(), open()]);
   assert.notEqual(a.ticket, b.ticket);
   assert.notEqual(a.image, b.image);
   a.onVerify();
   b.onVerify();
   await Promise.all([a.expect('verify_required'), b.expect('verify_required')]);
+  const foreign = await request(bindPath + '/verify', {
+    headers: { 'X-Mask-Page': '1', origin: 'https://elsewhere.invalid', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ticket: a.ticket, code: '0000' }),
+  });
+  assert.equal(foreign.status, 403);
+  assert.equal(checks.length, 0);
   for (const [tab, pin] of [[b, '0092'], [a, '0007']]) {
     const response = await verify(tab.ticket, pin);
     assert.equal(response.status, 202);
@@ -118,7 +183,7 @@ test('two tabs verify in reverse order, keep leading zeroes and retire terminal 
     assert.ok(checks.every(({ path, key }) => key && key !== tab.ticket && !path.includes(tab.ticket)));
   }
   assert.equal(checks.length, 2);
-});
+}
 
 test('closing one tab aborts only its own pending login and retires its ticket', options, async t => {
   const { open, verify, checks } = await fixture(t);

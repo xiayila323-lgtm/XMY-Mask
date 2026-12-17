@@ -1,5 +1,60 @@
 # 微信扫码绑定接口
 
+## 公网微信连接页
+
+主理人打开 [Mask 微信连接](https://msk.xmy.club/)，点击「生成我的二维码」。每个页面独立取码。保持页面打开，按手机提示扫码、确认，必要时在原页面输入数字。显示「微信已连接 Mask」后，在微信 ClawBot 私聊发送第一条消息，核验实际回复和个人工作区。
+
+域名接入只提供微信连接。当前没有公司登录或手机号校验，能访问入口的人均可尝试绑定。来源检查只约束浏览器请求，不能证明主理人身份。公司账号、业务授权和额度由后续账号接入处理。
+
+### 同源网页接口
+
+下表均相对当前页面根地址。浏览器请求由页面服务接收，管理凭证和上游绑定密钥仅由服务器持有。禁止将后台认证信息放进前端、URL 或日志。
+
+| 方法 | 路径 | 请求和返回 |
+| --- | --- | --- |
+| GET | `/`、`/page.css`、`/page.mjs`、`/events.mjs` | 分别请求页面与三个静态资源 |
+| HEAD | `/api/mask/wechat/bind` | 可选预热。204 表示受理，不生成二维码 |
+| POST | `/api/mask/wechat/bind` | 空请求体，不传 `{}`。200 后持续读取 `text/event-stream` |
+| POST | `/api/mask/wechat/bind/verify` | 仅在 `verify_required` 时提交。202 空响应，继续等待原始事件流 |
+
+三个 API 请求均携带 `X-Mask-Page: 1`。用 `fetch` 读取 POST 的返回流，不能改成 GET。浏览器自动发送 Host 和 Origin，前端不需要设置这两个请求头。预热可以没有 Origin，两个 POST 均须同源。每次点击只创建一次，不能在等待期间自动重发。
+
+```http
+POST /api/mask/wechat/bind HTTP/1.1
+Host: msk.xmy.club
+Origin: https://msk.xmy.club
+X-Mask-Page: 1
+Content-Length: 0
+```
+
+```text
+event: qr
+data: {"ticket":"<ticket>","image":"<data-URL>","expiresAt":"<UTC-ISO-8601>"}
+
+event: status
+data: {"status":"verify_required"}
+```
+
+按空行分隔事件，解析每条 `data` 的 JSON。将 `image` 直接赋给图片的 `src`，用 `expiresAt` 显示到期时间。`ticket` 仅保存在该页面内存中，断开或结束后失效。不要将二维码或验证码转发给别人。二次验证示例中的数字需替换为手机显示的最新字符串，保留开头的零。
+
+```http
+POST /api/mask/wechat/bind/verify HTTP/1.1
+Host: msk.xmy.club
+Origin: https://msk.xmy.club
+X-Mask-Page: 1
+Content-Type: application/json
+
+{"ticket":"<ticket>","code":"001234"}
+```
+
+网页只从原请求接收状态，完整状态表见下文。400 检查空请求体或验证参数，403 核对来源和转发，404 核对路径或已失效票据，409 表示当前不接受验证，413 表示验证请求过长，415 表示验证格式错误。页面服务遇到上游异常可能返回 502，预热失败可能返回 503。200 还需收到 `qr` 事件才表示取码成功。
+
+### 页面服务与 HTTPS 代理
+
+1. 页面服务环境变量设为 `MASK_WECHAT_PAGE_ORIGIN=https://msk.xmy.club`，只填一个 HTTPS 来源，不加路径、尾斜杠或账号信息。不设置时只允许原本机入口。服务始终监听 `127.0.0.1`，`MASK_WECHAT_PAGE_PORT` 仅指定页面端口，Gateway 地址从运行配置读取。
+2. 域名配置有效 HTTPS 证书，HTTP 跳转 HTTPS。仅按上表转发必要方法和路径到页面服务，禁止把 Gateway、原始绑定密钥接口和任意子路径转发给浏览器。Nginx 保留原始 Origin，向页面服务传 `Host $host`，用 `X-Forwarded-Proto $scheme` 覆盖来访请求的同名头。不要把公网来源改写为本机来源。页面服务不采信 `X-Forwarded-Host`。
+3. 禁用响应缓冲和缓存，允许持续连接。页面服务不转发网关注释心跳，建议代理读取超时至少 360 秒。多实例时确保验证码回到持有这张票据的页面服务。部署前确认无正在等待的扫码，只更新页面服务即可，无需重启 Gateway 或修改微信授权。
+
 ## 本机 HTML 连接页
 
 在安装 OpenClaw 和原版腾讯插件的电脑上，用 Node.js 24.2 或更新版本运行 `npm run wechat:page`，打开 [Mask 微信连接](http://127.0.0.1:18790/)。Windows 也可运行 `scripts/Open-WechatPage.ps1`，自动启动或复用页面服务并打开浏览器。配置从 `OPENCLAW_CONFIG_PATH`、`OPENCLAW_STATE_DIR` 或当前用户的默认目录读取。配置不在默认位置时，可以给脚本传 `-ConfigPath`。本机页面使用 18790 端口，复用原有 Gateway。
@@ -10,11 +65,11 @@
 
 [HTML](../services/wechat-page/index.html) 通过本机页面服务访问，不能只复制单个 HTML 文件运行。页面服务只监听本机回环地址，限定可用路径和浏览器来源。浏览器请求与下文同路径的 HEAD 和 POST，服务端代附认证并用腾讯插件随附的库本地绘码。浏览器只拿到图片、到期时间、随机临时票据和状态。验证数字由页面 POST 到 `/api/mask/wechat/bind/verify`，页面服务用临时票据找到本次绑定的密钥。连接结束或页面断开时删除票据。
 
-此页面供本机使用，其他设备上的浏览器不能直接打开此地址。公司服务端接入时应在自己的用户会话内调用下方接口，不能把 Gateway 管理端口或本机页面直接转发到公网。
+本机地址仅能在服务所在机器访问，其他设备请使用配置好的 HTTPS 域名。公司服务端如果自行接入，可在自己的用户会话内调用下方内部接口。
 
 ## 服务端调用
 
-接口由 `xmy-mask-native` 0.2.5 在现有 OpenClaw Gateway 上注册。它面向受信任的服务端，复用 Gateway 的 HTTP 认证和 `operator.admin` 权限。调用方负责将二维码内容展示给对应用户。手机绑定、主理人编号、业务权限和额度均不在本接口写入。
+接口从 `xmy-mask-native` 0.2.5 起在现有 OpenClaw Gateway 上注册。它面向受信任的服务端，复用 Gateway 的 HTTP 认证和 `operator.admin` 权限。调用方负责将二维码内容展示给对应用户。手机绑定、主理人编号、业务权限和额度均不在本接口写入。
 
 打开扫码页时，服务端可选用同一权限发送 `HEAD /api/mask/wechat/bind`。204 表示已受理预加载，仅导入腾讯登录模块，不取码、不启动登录。每个接口实例最多保留一个空闲线程，60 秒未用会释放。用户点击后再发 POST，每次登录独占线程，结束后销毁。直接发 POST 仍然可用。
 
