@@ -2,6 +2,7 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { nativeSessionWorkspace } from './managed-turn.mjs';
 import { bindPath, createWechatBindHandler } from './qr-http.mjs';
 import { createQrLogins } from './qr-login.mjs';
@@ -76,8 +77,7 @@ function checkedIndex(root, accounts) {
   return ids;
 }
 
-function duplicate(root, accounts, ids, accountId, userId) {
-  if (ids.includes(accountId)) return true;
+function previousBot(root, accounts, ids, accountId, userId) {
   // Never inherit a stale peer's state, even if the account index lost a row
   // or Tencent would treat a damaged account file as a new login.
   for (const id of [accountId, accounts.deriveRawAccountId?.(accountId)].filter(Boolean)) {
@@ -87,14 +87,18 @@ function duplicate(root, accounts, ids, accountId, userId) {
     }
   }
   if (accounts.loadWeixinAccount(accountId)) throw Error('Legacy WeChat credentials present');
-  return ids.some(id => {
+  let previous;
+  for (const id of ids) {
     const old = accounts.loadWeixinAccount(id);
     if (!old?.token || !valid(old.userId)) throw Error('Incomplete existing account');
-    return old.userId === userId;
-  });
+    if (old.userId !== userId) continue;
+    if (previous) throw Error('Conflicting WeChat accounts');
+    previous = { id, auth: old };
+  }
+  return previous;
 }
 
-export function createMaskConnector({ sdk, accounts, stateDirectory, current, mutate, rpc }) {
+export function createMaskConnector({ sdk, accounts, stateDirectory, current, mutate, rpc, getConfig, workbench }) {
   const root = join(stateDirectory, channel);
   async function status() {
     const snapshot = await rpc('channels.status', { channel, probe: false });
@@ -113,7 +117,21 @@ export function createMaskConnector({ sdk, accounts, stateDirectory, current, mu
     }
     await assertCurrent();
     const old = checkedIndex(root, accounts);
-    if (duplicate(root, accounts, old, accountId, userId)) return 'already_bound';
+    if (old.includes(accountId)) return 'already_bound';
+    const prior = previousBot(root, accounts, old, accountId, userId);
+    if (prior) {
+      // A revoked Tencent bot can still report running during its one-hour pause.
+      // Only a fresh confirmed login for this same sender can supersede it.
+      const probe = (token, baseUrl) => getConfig({ token, baseUrl, ilinkUserId: userId, timeoutMs: 5000 });
+      const stale = await probe(prior.auth.token, prior.auth.baseUrl);
+      if (stale.ret !== -14 && stale.errcode !== -14) {
+        if (stale.ret === 0 && !stale.errcode) return 'already_bound';
+        throw Error('Cannot verify existing WeChat authorization');
+      }
+      const fresh = await probe(botToken, baseUrl);
+      if (fresh.ret !== 0 || fresh.errcode) throw Error('Cannot verify new WeChat authorization');
+      await assertCurrent();
+    }
     const rows = await status();
     if (rows.some(row => row.accountId === accountId)) return 'already_bound';
     const previous = [...new Set([...old, ...rows.map(row => row.accountId)])];
@@ -146,8 +164,9 @@ export function createMaskConnector({ sdk, accounts, stateDirectory, current, mu
       throw Error('Mask route not active');
     }
     const live = checkedIndex(root, accounts);
-    if (duplicate(root, accounts, live, accountId, userId)) return 'already_bound';
-    if (JSON.stringify(live) !== JSON.stringify(old)) throw Error('Concurrent account edit');
+    if (!isDeepStrictEqual(live, old) || !isDeepStrictEqual(previousBot(root, accounts, live, accountId, userId), prior)) {
+      throw Error('Concurrent account edit');
+    }
     // No await between the last ownership check and native registration. Do
     // not call clearStaleAccountsForUserId or triggerWeixinChannelReload.
     nativeSessionWorkspace(active, stateDirectory, key, true);
@@ -170,11 +189,29 @@ export function createMaskConnector({ sdk, accounts, stateDirectory, current, mu
       const row = (await status().catch(() => [])).find(row => row.accountId === accountId);
       if (row?.configured && row.running && row.enabled !== false && !row.lastError &&
           target(sdk, current(), accountId, userId).sessionKey === key) {
-        if (notify) {
+        if (prior || notify) {
+          const saved = accounts.loadWeixinAccount(accountId);
+          if (saved?.userId !== userId || saved.token !== botToken || !valid(saved.savedAt)) return 'storage_unconfirmed';
+          if (prior) {
+            const unchanged = () => isDeepStrictEqual(checkedIndex(root, accounts), [...live, accountId]) &&
+              isDeepStrictEqual(accounts.loadWeixinAccount(prior.id), prior.auth) &&
+              isDeepStrictEqual(accounts.loadWeixinAccount(accountId), saved);
+            await assertCurrent();
+            if (!unchanged()) return 'storage_unconfirmed';
+            const stopped = await rpc('channels.stop', { channel, accountId: prior.id }).catch(() => null);
+            if (!stopped?.stopped && (await status()).some(r => r.accountId === prior.id && r.running)) {
+              return 'activation_unconfirmed';
+            }
+            await assertCurrent();
+            if (!unchanged()) return 'storage_unconfirmed';
+            // Retire the index entry only. Keep the old files, contexts and workspace.
+            accounts.unregisterWeixinAccountId(prior.id);
+            const expected = [...live.filter(id => id !== prior.id), accountId];
+            if (!isDeepStrictEqual(checkedIndex(root, accounts), expected)) return 'storage_unconfirmed';
+          }
           try {
-            const saved = accounts.loadWeixinAccount(accountId);
-            if (saved?.userId !== userId || saved.token !== botToken || !valid(saved.savedAt)) return 'storage_unconfirmed';
-            await notify({ accountId, senderId: userId, savedAt: saved.savedAt });
+            if (prior) workbench?.expired({ accountId: prior.id, senderId: userId, savedAt: prior.auth.savedAt });
+            await notify?.({ accountId, senderId: userId, savedAt: saved.savedAt });
           } catch { return 'workbench_unconfirmed'; }
         }
         return 'connected';
@@ -182,8 +219,8 @@ export function createMaskConnector({ sdk, accounts, stateDirectory, current, mu
     }
     return 'activation_unconfirmed';
   }
-  // Tencent uses a read-modify-write account index. Serialize the short
-  // registration step only, never the QR scans or the user's confirmation.
+  // Tencent uses a read-modify-write account index. Serialize registration,
+  // never the QR scans or the user's confirmation.
   let tail = Promise.resolve();
   return (login, assertCurrent, notify) => {
     const next = tail.then(() => attach(login, assertCurrent, notify));
@@ -203,7 +240,11 @@ export function registerWechatBind(api, { sdk, stateDirectory, stockPackage, rou
     ]);
     if (relative(stateDirectory, storage.resolveStateDir())) throw Error('WeChat state mismatch');
     const connect = createMaskConnector({
-      sdk, accounts, stateDirectory, current,
+      sdk, accounts, stateDirectory, current, workbench,
+      async getConfig(params) {
+        const { getConfig } = await load(join(stockPackage, 'dist/src/api/api.js'));
+        return getConfig(params);
+      },
       mutate: params => api.runtime.config.mutateConfigFile(params),
       async rpc(method, params) {
         const response = await dispatchGatewayMethod(method, params);

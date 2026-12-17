@@ -131,6 +131,12 @@ export function openWorkbench({ stateDirectory, origin, token, now = Date.now, r
     transition({ accountId: row.account, senderId: row.sender, savedAt: row.saved, mobile: row.mobile }, status);
   }
 
+  function expired({ accountId, senderId, savedAt }) {
+    if (typeof accountId !== 'string') return;
+    const row = find.get(accountId);
+    if (active(row) && row.sender === senderId && row.saved === savedAt) retire(row, 'expired');
+  }
+
   function userMessage(owner, item) {
     const row = find.get(owner.accountId);
     if (!active(row) || row.sender !== owner.fromUserId || row.saved !== owner.savedAt || !owner.sessionKey) return;
@@ -224,7 +230,7 @@ export function openWorkbench({ stateDirectory, origin, token, now = Date.now, r
     }
   }
   return {
-    bound, userMessage, reconcile,
+    bound, expired, userMessage, reconcile,
     flush(signal) { return running ??= drain(signal).finally(() => { running = undefined; }); },
     close: () => db.close(),
   };
@@ -274,6 +280,7 @@ export function registerWorkbench(api, { stateDirectory, stockPackage }, env = p
   });
   return {
     get bound() { return services.get(key)?.bound; },
+    expired(proof) { services.get(key)?.expired(proof); },
     userMessage(owner, item) { services.get(key)?.userMessage(owner, item); },
   };
 }

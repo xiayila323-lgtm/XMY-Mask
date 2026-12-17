@@ -165,6 +165,31 @@ test('removal, token expiry and rebind follow pending messages in order with a n
   assert.deepEqual(f.calls.filter(c => c.data.robot_id === 'two').map(c => c.data.status), ['bound', 'expired']);
 });
 
+test('rescan expires only the exact old robot authorization once and keeps its original mobile', async t => {
+  const f = fixture(t);
+  const old = bind('old');
+  const next = { ...bind('new', '2'), senderId: old.senderId };
+  const { accountId, senderId, savedAt } = old;
+  const proof = { accountId, senderId, savedAt };
+  f.wb.bound(old);
+  f.wb.bound(next);
+  await f.wb.flush();
+  f.wb.expired({ ...proof, accountId: 'missing' });
+  f.wb.expired({ ...proof, senderId: 'other' });
+  f.wb.expired({ ...proof, savedAt: new Date(start - 1).toISOString() });
+  await f.wb.flush();
+  assert.equal(f.calls.length, 2);
+  f.wb.expired(proof);
+  f.wb.expired(proof);
+  f.advance(10);
+  f.wb.userMessage(owner(old), user);
+  f.wb.userMessage(owner(next), user);
+  await f.wb.flush();
+  assert.deepEqual(f.calls.slice(2).map(({ data }) => [data.robot_id, data.status ?? data.role, data.mobile]), [
+    [old.accountId, 'expired', old.mobile], [next.accountId, 'user', next.mobile],
+  ]);
+});
+
 test('a newer login within a single status check interval closes the old conversation first', async t => {
   const f = fixture(t);
   const first = bind('one');
@@ -254,5 +279,8 @@ test('gateway service registers only with valid private configuration and runs o
   await jobs.get('callbacks').run();
   assert.equal(calls.length, 2);
   assert.equal(calls[1][0], origin + '/api/mask/robot/message');
+  wb.expired(bind('one'));
+  await jobs.get('callbacks').run();
+  assert.equal(calls[2][1].status, 'expired');
   assert.ok(!warnings.join(' ').includes(token));
 });

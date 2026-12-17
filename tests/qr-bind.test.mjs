@@ -31,6 +31,7 @@ function files(root) {
     loadWeixinAccount: id => read(file(id)),
     saveWeixinAccount: (id, data) => writeFileSync(file(id), JSON.stringify({ ...data, savedAt: new Date().toISOString() })),
     registerWeixinAccountId: id => writeFileSync(index, JSON.stringify([...(read(index) || []), id])),
+    unregisterWeixinAccountId: id => writeFileSync(index, JSON.stringify(read(index).filter(x => x !== id))),
   };
 }
 
@@ -78,7 +79,7 @@ async function fixture(t) {
     online.add(id);
   }
   const deps = {
-    sdk, accounts, stateDirectory, current,
+    sdk, accounts, stateDirectory, current, getConfig: async () => ({ ret: 0 }),
     async mutate({ afterWrite, mutate }) {
       assert.deepEqual(afterWrite, { mode: 'auto' });
       const draft = structuredClone(cfg);
@@ -147,6 +148,95 @@ test('existing bot ID, same sender and concurrent duplicate scans cannot replace
   assert.equal(mutations.length, 0);
   assert.deepEqual(await Promise.all([connect(login('new'), check), connect(login('new'), check)]), ['connected', 'already_bound']);
   assert.deepEqual(started, ['new-im-bot']);
+});
+
+test('confirmed replacement retires only the expired bot after the new one runs, without deleting private state', async t => {
+  const { deps, root, started } = await fixture(t);
+  const { accounts } = deps;
+  const old = accounts.loadWeixinAccount('old-im-bot');
+  const prior = ['old-im-bot.json', 'other-im-bot.json'].map(name => join(root, 'accounts', name));
+  const contexts = join(root, 'accounts/old-im-bot.context-tokens.json');
+  writeFileSync(contexts, '{}');
+  const snapshots = prior.map(path => readFileSync(path));
+  const next = { ...login('replacement'), userId: old.userId };
+  const stopped = [], expired = [], bound = [];
+  const connect = createMaskConnector({
+    ...deps,
+    async getConfig({ token, ilinkUserId }) {
+      assert.equal(ilinkUserId, old.userId);
+      return token === old.token ? { errcode: -14 } : { ret: 0 };
+    },
+    async rpc(method, args) {
+      if (method !== 'channels.stop') return deps.rpc(method, args);
+      assert.deepEqual(started, ['replacement-im-bot']);
+      stopped.push(args.accountId);
+      return { stopped: true };
+    },
+    workbench: { expired: row => expired.push(row) },
+  });
+  const scan = () => connect(next, check, row => bound.push(row));
+  assert.deepEqual(await Promise.all([scan(), scan()]), ['connected', 'already_bound']);
+  assert.deepEqual(stopped, ['old-im-bot']);
+  assert.deepEqual(expired, [{ accountId: 'old-im-bot', senderId: old.userId, savedAt: old.savedAt }]);
+  assert.deepEqual(bound.map(x => x.accountId), ['replacement-im-bot']);
+  assert.deepEqual(accounts.listIndexedWeixinAccountIds(), ['other-im-bot', 'replacement-im-bot']);
+  assert.deepEqual(prior.map(path => readFileSync(path)), snapshots);
+  assert.equal(readFileSync(contexts, 'utf8'), '{}');
+});
+
+test('active, unknown and concurrently renewed authorizations cannot be displaced', async t => {
+  const { deps, started } = await fixture(t);
+  const next = { ...login('replacement'), userId: login('old').userId };
+  for (const getConfig of [async () => { throw Error('timeout'); }, async () => ({ ret: -1 }),
+    async () => ({ ret: -14 }), async ({ token }) => {
+      if (token === next.botToken) return { ret: 0 };
+      deps.accounts.saveWeixinAccount('old-im-bot', { userId: next.userId, token: 'renewed' });
+      return { errcode: -14 };
+    }]) {
+    const connect = createMaskConnector({ ...deps, getConfig });
+    await assert.rejects(connect(next, check));
+    assert.deepEqual(deps.accounts.listIndexedWeixinAccountIds(), ['old-im-bot', 'other-im-bot']);
+  }
+  assert.deepEqual(started, []);
+});
+
+test('a new login cannot claim another bot ID or retire a binding changed during activation', async t => {
+  const { deps } = await fixture(t);
+  const old = login('old');
+  const calls = [];
+  const connect = createMaskConnector({ ...deps,
+    getConfig: async ({ token }) => token === old.botToken ? { errcode: -14 } : { ret: 0 },
+    rpc: async (method, params) => {
+      calls.push(method);
+      if (method === 'channels.start') deps.accounts.saveWeixinAccount('old-im-bot', {
+        userId: old.userId, token: 'renewed',
+      });
+      return deps.rpc(method, params);
+    },
+  });
+  assert.equal(await connect({ ...login('other'), userId: old.userId }, check), 'already_bound');
+  assert.deepEqual(calls, []);
+  assert.equal(await connect({ ...login('renew'), userId: old.userId }, check), 'storage_unconfirmed');
+  assert.ok(!calls.includes('channels.stop'));
+  assert.equal(deps.accounts.loadWeixinAccount('old-im-bot').token, 'renewed');
+});
+
+test('failed activation never retires an existing account or issues a workbench binding', async t => {
+  const { deps } = await fixture(t);
+  const old = login('old');
+  const calls = [];
+  const connect = createMaskConnector({ ...deps,
+    getConfig: async ({ token }) => token === old.botToken ? { ret: -14 } : { ret: 0 },
+    rpc: async (method, params) => {
+      calls.push(method);
+      if (method === 'channels.start') return { started: false };
+      return deps.rpc(method, params);
+    },
+    workbench: { expired: () => calls.push('expired') },
+  });
+  assert.equal(await connect({ ...login('renew'), userId: old.userId }, check, () => calls.push('bound')), 'activation_unconfirmed');
+  assert.ok(deps.accounts.listIndexedWeixinAccountIds().includes('old-im-bot'));
+  assert.ok(!calls.some(m => ['channels.stop', 'expired', 'bound'].includes(m)));
 });
 
 test('unsafe DM scope, conflicting routes, cancelled requests or a broken account index fail before registering', async t => {
