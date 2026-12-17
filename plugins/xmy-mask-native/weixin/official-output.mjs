@@ -40,7 +40,7 @@ export function readNativeProof(state, identity) {
       typeof contextToken !== 'string' || !contextToken.trim()) {
     throw new Error('Unverified native WeChat recipient');
   }
-  return { token: account.token, contextToken, fromUserId };
+  return { token: account.token, contextToken, fromUserId, savedAt: account.savedAt };
 }
 
 function array(value) {

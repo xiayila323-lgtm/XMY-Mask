@@ -105,7 +105,7 @@ export function createMaskConnector({ sdk, accounts, stateDirectory, current, mu
     return rows;
   }
 
-  async function attach(login, assertCurrent) {
+  async function attach(login, assertCurrent, notify) {
     const { userId, botToken, baseUrl } = login;
     const accountId = valid(login.accountId) && sdk.normalizeOptionalAccountId(login.accountId);
     if (login.connected !== true || !accountId || !valid(userId) || !valid(botToken)) {
@@ -169,21 +169,30 @@ export function createMaskConnector({ sdk, accounts, stateDirectory, current, mu
       await assertCurrent();
       const row = (await status().catch(() => [])).find(row => row.accountId === accountId);
       if (row?.configured && row.running && row.enabled !== false && !row.lastError &&
-          target(sdk, current(), accountId, userId).sessionKey === key) return 'connected';
+          target(sdk, current(), accountId, userId).sessionKey === key) {
+        if (notify) {
+          try {
+            const saved = accounts.loadWeixinAccount(accountId);
+            if (saved?.userId !== userId || saved.token !== botToken || !valid(saved.savedAt)) return 'storage_unconfirmed';
+            await notify({ accountId, senderId: userId, savedAt: saved.savedAt });
+          } catch { return 'workbench_unconfirmed'; }
+        }
+        return 'connected';
+      }
     }
     return 'activation_unconfirmed';
   }
   // Tencent uses a read-modify-write account index. Serialize the short
   // registration step only, never the QR scans or the user's confirmation.
   let tail = Promise.resolve();
-  return (login, assertCurrent) => {
-    const next = tail.then(() => attach(login, assertCurrent));
+  return (login, assertCurrent, notify) => {
+    const next = tail.then(() => attach(login, assertCurrent, notify));
     tail = next.then(() => {}, () => {});
     return next;
   };
 }
 
-export function registerWechatBind(api, { sdk, stateDirectory, stockPackage, routingSdkPath, current }) {
+export function registerWechatBind(api, { sdk, stateDirectory, stockPackage, routingSdkPath, current, workbench }) {
   if (!stockPackage || !api.registerHttpRoute) return;
   const host = dirname(routingSdkPath);
   let handler;
@@ -203,7 +212,7 @@ export function registerWechatBind(api, { sdk, stateDirectory, stockPackage, rou
       },
     });
     return createWechatBindHandler({
-      scope: getPluginRuntimeGatewayRequestScope, connect,
+      scope: getPluginRuntimeGatewayRequestScope, connect, workbench,
       ...createQrLogins({ stockPackage, stateDirectory }),
     });
   }

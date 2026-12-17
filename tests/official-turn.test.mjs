@@ -11,7 +11,7 @@ import { createPersonalTools } from '../plugins/xmy-mask-native/personal-data.mj
 const channel = 'openclaw-weixin';
 const key = (account, sender) => ['agent', 'mask', channel, account, 'direct', sender].join(':');
 
-function fixture(renderWechatText, { opc, report, resolve = () => undefined } = {}) {
+function fixture(renderWechatText, { opc, report, workbench, resolve = () => undefined } = {}) {
   const state = mkdtempSync(join(tmpdir(), 'mask-native-chat-'));
   const publicWorkspace = join(state, 'public');
   mkdirSync(publicWorkspace);
@@ -24,7 +24,7 @@ function fixture(renderWechatText, { opc, report, resolve = () => undefined } = 
   const json = (file, value) => writeFileSync(join(state, channel, file), JSON.stringify(value));
   json('accounts.json', accounts);
   for (const id of accounts) {
-    json('accounts/' + id + '.json', { userId: 'peer-' + id, token: 'placeholder-' + id });
+    json('accounts/' + id + '.json', { userId: 'peer-' + id, token: 'placeholder-' + id, savedAt: '2026-12-01T09:00:00.000Z' });
     json('accounts/' + id + '.context-tokens.json', { ['peer-' + id]: 'context-placeholder-' + id });
     saved.set(key(id, 'peer-' + id), { sessionId: 'session-' + id });
   }
@@ -44,7 +44,7 @@ function fixture(renderWechatText, { opc, report, resolve = () => undefined } = 
   };
   const hooks=createOfficialWechatTurn({stateDirectory:state,current:()=>cfg,session,
     route:({accountId,peer})=>({agentId:'mask',sessionKey:key(accountId,peer.id)}),
-    resolve, report, renderWechatText, opc});
+    resolve, report, renderWechatText, opc, workbench});
   const incoming=(id,overrides={})=>{
     const sender='peer-'+id;
     const ctx={AccountId:id,From:sender,To:sender,OriginatingTo:sender,OriginatingChannel:channel,
@@ -77,6 +77,96 @@ function fixture(renderWechatText, { opc, report, resolve = () => undefined } = 
     });
   };
   return {hooks,state,cfg,saved,replies,incoming,deliver,edits:()=>edits};
+}
+
+test('only raw private WeChat input and its own attachment URLs reach the workbench', async () => {
+  const messages = [];
+  const f = fixture(undefined, {
+    workbench: { userMessage(owner, data) { messages.push({ owner, data }); } },
+    opc: { async readMedia() { return { contentType: 'image/png', buffer: Buffer.from('fixture') }; } },
+  });
+  await f.incoming('one', { Provider: 'webchat' });
+  await f.incoming('one', { ChatType: 'group' });
+  await f.incoming('one', { SessionKey: key('two', 'peer-two') });
+  assert.equal(messages.length, 0);
+  const time = 1797100000123;
+  const raw = '  找云南团\n亲子游  ';
+  await f.incoming('one', { MessageSidFull: '微信-1', MessageSid: 'fallback', CommandBody: raw.trim(), RawBody: raw,
+    BodyForAgent: 'hidden', ReplyToIsQuote: true, ReplyToBody: 'history', Timestamp: time, context_token: 'placeholder',
+    media: [{ url: 'https://cdn.example.invalid/quoted.png' }] });
+  assert.deepEqual(messages, [{
+    owner: { channelId: channel, accountId: 'one', fromUserId: 'peer-one', sessionKey: key('one', 'peer-one'), savedAt: '2026-12-01T09:00:00.000Z' },
+    data: { content: raw, id: '微信-1', time },
+  }]);
+  const url = 'https://cdn.example.invalid/';
+  const media = [{ contentType: 'image/png', url: url + 'photo' }, { contentType: 'application/pdf', url: url + 'itinerary' }];
+  await f.incoming('two', { MessageSidFull: '微信-2', Body: '附件说明', media });
+  const [, photo, file] = messages;
+  assert.equal(photo.owner.accountId, 'two');
+  assert.equal(photo.data.type, 'image');
+  assert.equal(photo.data.content, '附件说明');
+  assert.equal(photo.data.mediaUrl, media[0].url);
+  assert.notEqual(photo.data.id, file.data.id);
+  assert.equal(file.data.mediaUrl, media[1].url);
+  assert.equal(file.data.type, 'file');
+  await f.incoming('two', { Body: '[图片]', media: [{ path: 'private-path', contentType: 'image/png' }] });
+  assert.doesNotMatch(JSON.stringify(messages), /private-path|\[图片\]|hidden|history|quoted|placeholder/u);
+  const count = messages.length;
+  await f.deliver('one', { mediaUrls: [url + 'poster.png'] });
+  const transport = { channelId: channel, accountId: 'one' };
+  const runId = '7bb2583f-b2b1-4621-a63a-ed62a984d280';
+  for (const mediaUrls of [[], [f.replies.get('one')[0].mediaUrl]]) {
+    const out = { to: 'peer-one', content: '机器人回复' };
+    assert.equal(await f.hooks.sending({ ...out, metadata: { runId, channel, mediaUrls } }, transport), undefined);
+    f.hooks.sent({ ...out, runId, success: true }, { ...transport, conversationId: out.to, runId });
+  }
+  assert.equal(messages.length, count);
+});
+
+test('workbench errors never interrupt WeChat or include raw data in diagnostics', async () => {
+  const reports = [];
+  const f = fixture(undefined, {
+    report: row => reports.push(row),
+    workbench: { userMessage() { throw new Error('sensitive failure'); } },
+  });
+  assert.equal(await f.incoming('one'), undefined);
+  assert.deepEqual(reports.map(row => row.source), ['workbench-message']);
+  assert.doesNotMatch(JSON.stringify(reports), /sensitive failure/u);
+});
+
+if (process.env.XMY_QR_ROUTING_SDK && process.env.XMY_QR_TENCENT_DIST) {
+  test('installed Tencent and OpenClaw hooks preserve the workbench message boundary offline', async t => {
+    const rows = [];
+    const f = fixture(undefined, { workbench: { userMessage(_owner, data) { rows.push(data); } } });
+    const before = process.env.OPENCLAW_STATE_DIR;
+    process.env.OPENCLAW_STATE_DIR = f.state;
+    t.after(() => {
+      if (before === undefined) delete process.env.OPENCLAW_STATE_DIR;
+      else process.env.OPENCLAW_STATE_DIR = before;
+    });
+    const sdk = name => import(pathToFileURL(join(dirname(process.env.XMY_QR_ROUTING_SDK), name)));
+    const stock = name => import(pathToFileURL(join(process.env.XMY_QR_TENCENT_DIST, 'src/messaging', name)));
+    const { initializeGlobalHookRunner, resetGlobalHookRunner } = await sdk('hook-runtime.js');
+    const { finalizeInboundContext } = await sdk('reply-dispatch-runtime.js');
+    const { weixinMessageToMsgContext } = await stock('inbound.js');
+    const { applyWeixinMessageSendingHook, emitWeixinMessageSent } = await stock('outbound-hooks.js');
+    const typedHooks = [['message_sending', f.hooks.sending], ['message_sent', f.hooks.sent]]
+      .map(([hookName, handler]) => ({ pluginId: 'xmy-mask-native', hookName, handler }));
+    initializeGlobalHookRunner({ hooks: [], plugins: [], typedHooks });
+    t.after(() => resetGlobalHookRunner());
+    const incoming = weixinMessageToMsgContext({ from_user_id: 'peer-one', message_id: 'provider-1',
+      create_time_ms: 1797100000123, item_list: [{ type: 1, text_item: { text: '你好' } }] }, 'one');
+    await f.incoming('one', finalizeInboundContext(incoming));
+    const send = { accountId: 'one', to: 'peer-one', runId: '7bb2583f-b2b1-4621-a63a-ed62a984d280' };
+    const { text, cancelled } = await applyWeixinMessageSendingHook({ ...send, text: '你好呀' });
+    assert.equal(cancelled, false);
+    assert.equal(rows.length, 1);
+    emitWeixinMessageSent({ ...send, content: text, success: true });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(rows, [
+      { id: 'provider-1', time: 1797100000123, content: '你好' },
+    ]);
+  });
 }
 
 test('Mask receives every original query and OPC attachments stay in the originating WeChat session', async () => {

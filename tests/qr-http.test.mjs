@@ -105,6 +105,20 @@ test('bind rejects non-admins before creating a QR and hides unknown sessions', 
   assert.equal((await request('/' + randomUUID())).status, 404);
 });
 
+test('a mobile ticket requires a configured workbench and accepts no authority overrides', options, async t => {
+  const { request, sessions } = await fixture(t);
+  const post = body => request('', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const mobile = '139' + '0'.repeat(8);
+  for (const invalid of [null, 0, Number(mobile), '', ' ' + mobile, '86' + mobile, mobile + 'x', [mobile]]) {
+    assert.equal((await post({ mobile: invalid })).status, 400);
+  }
+  assert.equal((await post({ mobile, robot_id: 'other' })).status, 400);
+  for (const prefix of ['', '+86', '0086']) {
+    assert.equal((await post({ mobile: prefix + mobile })).status, 503);
+  }
+  assert.equal(sessions.size, 0);
+});
+
 test('parallel binds isolate QR, PIN, status and final credentials', options, async t => {
   const { open, request, calls } = await fixture(t);
   const [a, b] = await Promise.all([open(), open()]);

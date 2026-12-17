@@ -29,7 +29,7 @@ function files(root) {
   return {
     listIndexedWeixinAccountIds: () => read(index) || [],
     loadWeixinAccount: id => read(file(id)),
-    saveWeixinAccount: (id, data) => writeFileSync(file(id), JSON.stringify(data)),
+    saveWeixinAccount: (id, data) => writeFileSync(file(id), JSON.stringify({ ...data, savedAt: new Date().toISOString() })),
     registerWeixinAccountId: id => writeFileSync(index, JSON.stringify([...(read(index) || []), id])),
   };
 }
@@ -169,7 +169,37 @@ test('unsafe DM scope, conflicting routes, cancelled requests or a broken accoun
 test('a successful scan without a running channel never reports connected', async t => {
   const { deps } = await fixture(t);
   const rpc = (method, params) => method === 'channels.start' ? { started: true } : deps.rpc(method, params);
-  assert.equal(await createMaskConnector({ ...deps, rpc })(login('new'), check), 'activation_unconfirmed');
+  const records = [];
+  assert.equal(await createMaskConnector({ ...deps, rpc })(login('new'), check, row => records.push(row)), 'activation_unconfirmed');
+  assert.deepEqual(records, []);
+});
+
+test('only a confirmed new connection passes its normalized robot and owner to the workbench', async t => {
+  const { deps, connect, started } = await fixture(t);
+  const records = [];
+  const notify = row => records.push(row);
+  assert.equal(await connect(login('old'), check, notify), 'already_bound');
+  assert.equal(await connect(login('new'), check, notify), 'connected');
+  assert.equal(await connect(login('new'), check, notify), 'already_bound');
+  const savedAt = deps.accounts.loadWeixinAccount('new-im-bot').savedAt;
+  assert.ok(Number.isFinite(Date.parse(savedAt)));
+  assert.deepEqual(records, [{ accountId: 'new-im-bot', senderId: 'new@im.wechat', savedAt }]);
+  assert.equal(await connect(login('next'), check, async () => { throw Error('queue unavailable'); }), 'workbench_unconfirmed');
+  assert.deepEqual(started, ['new-im-bot', 'next-im-bot']);
+  assert.equal(deps.accounts.loadWeixinAccount('next-im-bot').userId, 'next@im.wechat');
+});
+
+test('replaced credentials during activation cannot acquire a workbench association', async t => {
+  const { deps } = await fixture(t);
+  const rpc = (method, params) => {
+    if (method === 'channels.start') deps.accounts.saveWeixinAccount(params.accountId, {
+      userId: login('new').userId, token: 'fixture-changed',
+    });
+    return deps.rpc(method, params);
+  };
+  const records = [];
+  assert.equal(await createMaskConnector({ ...deps, rpc })(login('new'), check, row => records.push(row)), 'storage_unconfirmed');
+  assert.deepEqual(records, []);
 });
 
 test('partial channel inventories and stale token files never become a new binding', async t => {

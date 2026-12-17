@@ -2,6 +2,7 @@ import { createRequire } from 'node:module';
 import { basename, isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { registerWechatBind } from './weixin/qr-bind.mjs';
+import { registerWorkbench } from './weixin/workbench.mjs';
 import { createColumbusPosterLookup, readColumbusToken } from './columbus.mjs';
 import { createOpcClient, isOpcCapability, opcNotices } from './opc.mjs';
 import { createCompanyClient } from './company.mjs';
@@ -171,7 +172,8 @@ function registerShared(api, config) {
     const posterLookup = createColumbusPosterLookup(config.columbus?.posterDns);
     const stockPackage = api.config.plugins?.load?.paths?.find(path =>
       path.endsWith('openclaw-weixin') && path.includes('@tencent-weixin'));
-    registerWechatBind(api, { sdk, stateDirectory, stockPackage, routingSdkPath: config.routingSdkPath, current });
+    const workbench = registerWorkbench(api, { stateDirectory, stockPackage });
+    registerWechatBind(api, { sdk, stateDirectory, stockPackage, routingSdkPath: config.routingSdkPath, current, workbench });
     let markdownModule;
     // Match Tencent's sendText filter before approving any exact-text delivery.
     renderWechatText = async text => {
@@ -182,7 +184,7 @@ function registerShared(api, config) {
       return filter.feed(text) + filter.flush();
     };
     stock = createOfficialWechatTurn({
-      stateDirectory, current, resolve,
+      stateDirectory, current, resolve, workbench,
       pluginDir: api.config.plugins?.load?.paths?.find(p => isAbsolute(p) && basename(p) === 'xmy-mask-native'),
       session: api.runtime.agent.session,
       route: resolveAgentRoute,

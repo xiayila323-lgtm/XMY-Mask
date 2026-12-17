@@ -1,10 +1,10 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
-import { bindPath } from '../../plugins/xmy-mask-native/weixin/qr-http.mjs';
+import { bindPath, isMobileBind } from '../../plugins/xmy-mask-native/weixin/qr-http.mjs';
 import { events } from './events.mjs';
 
 const assets = new Map([
@@ -13,7 +13,7 @@ const assets = new Map([
 ].map(([route, file, type]) => [route, { type, body: readFileSync(new URL(file, import.meta.url)) }]));
 const live = new Set(['waiting', 'verify_required', 'connecting']);
 const ended = new Set(['connected', 'already_bound', 'expired', 'cancelled', 'failed',
-  'storage_unconfirmed', 'activation_unconfirmed']);
+  'storage_unconfirmed', 'activation_unconfirmed', 'workbench_unconfirmed']);
 
 function localRenderer(plugin) {
   // Use the same local QR library as the installed WeChat plugin. No remote QR service.
@@ -47,6 +47,7 @@ function localConfig() {
 }
 
 export function createWechatPage({ gatewayUrl, token, renderQr,
+  bindToken = process.env.MASK_WORKBENCH_BIND_TOKEN,
   publicOrigin = process.env.MASK_WECHAT_PAGE_ORIGIN || '' } = localConfig()) {
   if (!/^http:\/\/127\.0\.0\.1:\d+$/u.test(gatewayUrl)) throw Error('Expected a loopback gateway');
   const publicUrl = publicOrigin ? new URL(publicOrigin) : null;
@@ -56,20 +57,13 @@ export function createWechatPage({ gatewayUrl, token, renderQr,
   const endpoint = gatewayUrl + bindPath;
   const tickets = new Map();
   const auth = { Authorization: 'Bearer ' + token };
+  const workbenchAuth = bindToken && Buffer.from('Bearer ' + bindToken);
   const end = (res, status) => res.writeHead(status).end();
 
-  async function verify(req, res) {
-    if (req.headers['content-type']?.split(';')[0] !== 'application/json') return end(res, 415);
-    let body = '';
-    for await (const chunk of req) {
-      body += chunk;
-      if (body.length > 256) return end(res, 413);
-    }
-    let input;
-    try { input = JSON.parse(body); } catch { return end(res, 400); }
-    if (typeof input?.code !== 'string' || !/^\d+$/u.test(input.code)) return end(res, 400);
+  async function verify(input, res, workbench) {
+    if (typeof input?.code !== 'string' || !/^\d+$/u.test(input.code) || Object.keys(input).length !== 2) return end(res, 400);
     const item = tickets.get(input.ticket);
-    if (!item) return end(res, 404);
+    if (!item || item.workbench !== workbench) return end(res, 404);
     if (item.status !== 'verify_required') return end(res, 409);
     const reply = await fetch(endpoint + '/' + item.id + '/verify', {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20000),
@@ -80,7 +74,7 @@ export function createWechatPage({ gatewayUrl, token, renderQr,
     end(res, reply.status === 202 ? 202 : reply.status === 409 ? 409 : 502);
   }
 
-  async function bind(res) {
+  async function bind(res, mobile) {
     const owner = new AbortController();
     const signal = AbortSignal.any([owner.signal, AbortSignal.timeout(350000)]);
     const ticket = randomUUID();
@@ -88,8 +82,15 @@ export function createWechatPage({ gatewayUrl, token, renderQr,
     const close = () => { tickets.delete(ticket); owner.abort(); };
     res.once('close', close);
     try {
-      const reply = await fetch(endpoint, { method: 'POST', headers: { ...auth, Accept: 'text/event-stream' }, signal, redirect: 'error' });
-      if (!reply.ok || !reply.headers.get('content-type')?.startsWith('text/event-stream')) return end(res, 502);
+      const reply = await fetch(endpoint, {
+        method: 'POST', signal, redirect: 'error',
+        headers: { ...auth, Accept: 'text/event-stream', 'Content-Type': 'application/json' },
+        body: mobile ? JSON.stringify({ mobile }) : undefined,
+      });
+      if (!reply.ok || !reply.headers.get('content-type')?.startsWith('text/event-stream')) {
+        await reply.body?.cancel();
+        return end(res, reply.status === 503 ? 503 : 502);
+      }
       const keepAlive = () => {
         if (res.headersSent && !res.destroyed) res.write(': waiting\n\n');
       };
@@ -98,7 +99,7 @@ export function createWechatPage({ gatewayUrl, token, renderQr,
         if (event === 'qr' && !tickets.has(ticket)) {
           if (!/^[0-9a-f-]{36}$/u.test(value.id) || !value.bindKey || !Number.isFinite(Date.parse(value.expiresAt))) break;
           const image = renderQr(value.qrContent);
-          tickets.set(ticket, { id: value.id, key: value.bindKey, status: 'waiting' });
+          tickets.set(ticket, { id: value.id, key: value.bindKey, status: 'waiting', workbench: Boolean(mobile) });
           res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'X-Accel-Buffering': 'no' });
           emit('qr', { ticket, image, expiresAt: value.expiresAt });
         } else {
@@ -130,16 +131,36 @@ export function createWechatPage({ gatewayUrl, token, renderQr,
       res.writeHead(200, { 'Content-Type': asset.type + '; charset=utf-8' });
       return res.end(asset.body);
     }
-    if (req.headers['x-mask-page'] !== '1' || (req.headers.origin && req.headers.origin !== origin)) return end(res, 403);
-    if (req.url === bindPath && req.method === 'HEAD') {
-      const reply = await fetch(endpoint, { method: 'HEAD', headers: auth, redirect: 'error', signal: AbortSignal.timeout(30000) });
-      return end(res, reply.status === 204 ? 204 : 503);
+    // A browser's Origin cannot attest to a signed-in workbench account.
+    const workbench = req.headers.authorization !== undefined;
+    if (workbench) {
+      const presented = Buffer.from(req.headers.authorization);
+      if (req.method !== 'POST' || req.headers.origin !== undefined || !workbenchAuth ||
+          presented.length !== workbenchAuth.length || !timingSafeEqual(presented, workbenchAuth)) return end(res, 403);
+    } else {
+      if (req.headers['x-mask-page'] !== '1' || (req.headers.origin && req.headers.origin !== origin)) return end(res, 403);
+      if (req.url === bindPath && req.method === 'HEAD') {
+        const reply = await fetch(endpoint, { method: 'HEAD', headers: auth, redirect: 'error', signal: AbortSignal.timeout(30000) });
+        return end(res, reply.status === 204 ? 204 : 503);
+      }
+      if (req.method !== 'POST' || req.headers.origin !== origin) return end(res, 403);
+      if (req.url === bindPath) {
+        if (req.headers['transfer-encoding'] || Number(req.headers['content-length'] || 0) !== 0) return end(res, 400);
+        return bind(res);
+      }
     }
-    if (req.method !== 'POST' || req.headers.origin !== origin) return end(res, 403);
-    if (req.url === bindPath + '/verify') return verify(req, res);
-    if (req.url !== bindPath) return end(res, 404);
-    if (req.headers['transfer-encoding'] || Number(req.headers['content-length'] || 0) !== 0) return end(res, 400);
-    return bind(res);
+    if (req.url !== bindPath && req.url !== bindPath + '/verify') return end(res, 404);
+    if (req.headers['content-type']?.split(';')[0] !== 'application/json') return end(res, 415);
+    let body = '';
+    for await (const chunk of req) {
+      body += chunk;
+      if (body.length > 256) return end(res, 413);
+    }
+    let input;
+    try { input = JSON.parse(body); } catch { return end(res, 400); }
+    if (req.url === bindPath + '/verify') return verify(input, res, workbench);
+    if (!isMobileBind(input)) return end(res, 400);
+    return bind(res, input.mobile);
   }
   return createServer((req, res) => {
     serve(req, res).catch(() => {

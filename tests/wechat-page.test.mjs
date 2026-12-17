@@ -7,7 +7,7 @@ import { bindPath, createWechatBindHandler } from '../plugins/xmy-mask-native/we
 import { createWechatPage } from '../services/wechat-page/server.mjs';
 
 const options = { timeout: 10_000 };
-const privateFields = /fixture-secret|private-qr|qrContent|bindKey|"id"\s*:/u;
+const privateFields = /fixture-secret|private-qr|qrContent|bindKey|"id"\s*:|mobile|13900000/u;
 
 async function listen(t, server) {
   server.listen(0, '127.0.0.1');
@@ -18,11 +18,12 @@ async function listen(t, server) {
 
 const publicOrigin = 'https://msk.xmy.club';
 
-async function fixture(t, { publish = false, proxy = false } = {}) {
+async function fixture(t, { publish = false, proxy = false, bindToken = '', workbench } = {}) {
   const pending = new Map(), checks = [];
   const token = 'fixture-secret-' + randomUUID();
   // Exercise the actual binding protocol, replacing only Tencent login and account registration.
   const handler = createWechatBindHandler({
+    workbench,
     scope: () => ({ gatewayMethodDispatchAllowed: true, client: { connect: { scopes: ['operator.admin'] } } }),
     prepare() {},
     async start({ signal, onVerify }) {
@@ -33,7 +34,11 @@ async function fixture(t, { publish = false, proxy = false } = {}) {
       signal.addEventListener('abort', () => reject(signal.reason), { once: true });
       return { qrContent, result, verify: code => pins.push(code) };
     },
-    async connect() { return 'connected'; },
+    async connect(login, assertCurrent, notify) {
+      await assertCurrent();
+      await notify?.({ accountId: login.accountId, senderId: login.userId });
+      return 'connected';
+    },
   });
   const gatewayUrl = await listen(t, createServer((req, res) => {
     if (req.headers.authorization !== 'Bearer ' + token) return res.writeHead(401).end();
@@ -41,7 +46,7 @@ async function fixture(t, { publish = false, proxy = false } = {}) {
     return handler(req, res);
   }));
   const images = new Map();
-  const local = await listen(t, createWechatPage({ gatewayUrl, token, publicOrigin: publish ? publicOrigin : '', renderQr(text) {
+  const local = await listen(t, createWechatPage({ gatewayUrl, token, bindToken, publicOrigin: publish ? publicOrigin : '', renderQr(text) {
     const image = 'data:image/png;base64,' + Buffer.from(randomUUID()).toString('base64');
     images.set(image, pending.get(text));
     return image;
@@ -65,8 +70,8 @@ async function fixture(t, { publish = false, proxy = false } = {}) {
   const verify = (ticket, code) => request(bindPath + '/verify', {
     headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ ticket, code }),
   });
-  async function open() {
-    const response = await request(bindPath);
+  async function open(init) {
+    const response = await request(bindPath, init);
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-type'), /text\/event-stream/u);
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -131,6 +136,57 @@ test('bad public origins stop startup before serving requests', () => {
   for (const origin of ['http://msk.xmy.club', publicOrigin + '/path', 'https://user@msk.xmy.club', publicOrigin + '?q=1']) {
     assert.throws(() => createWechatPage({ gatewayUrl: 'http://127.0.0.1:18789', publicOrigin: origin }));
   }
+});
+
+test('only the authenticated workbench backend may submit a phone and use its verification ticket', options, async t => {
+  const records = [];
+  const bindToken = 'fixture-secret-' + randomUUID();
+  const headers = { Authorization: 'Bearer ' + bindToken, 'Content-Type': 'application/json; charset=utf-8' };
+  const workbench = { bound: event => records.push(event) };
+  const params = { proxy: true, publish: true, bindToken, workbench };
+  const { open, request, verify, pending } = await fixture(t, params);
+  const page = { 'X-Mask-Page': '1', origin: publicOrigin, 'Content-Type': 'application/json' };
+  const phones = ['+86', '0086'].map((p, i) => p + '139' + '0'.repeat(7) + i);
+  const phone = mobile => ({ headers, body: JSON.stringify({ mobile }) });
+  for (const invalid of [page, { ...headers, ...page }, { ...headers, Authorization: 'Bearer ' + randomUUID() }, {}]) {
+    const reply = await request(bindPath, { ...phone(phones[0]), headers: invalid });
+    assert.ok([400, 403].includes(reply.status));
+  }
+  const disabled = await fixture(t, { ...params, bindToken: '' });
+  assert.equal((await disabled.request(bindPath, phone(phones[0]))).status, 403);
+  const unavailable = await fixture(t, { ...params, workbench: undefined });
+  assert.equal((await unavailable.request(bindPath, phone(phones[0]))).status, 503);
+  assert.equal((await request(bindPath, { headers, body: '{}' })).status, 400);
+  assert.equal(pending.size, 0);
+
+  const pin = ticket => request(bindPath + '/verify', { headers, body: JSON.stringify({ ticket, code: '0091' }) });
+  const [a, b, web] = await Promise.all([open(phone(phones[0])), open(phone(phones[1])), open()]);
+  a.onVerify();
+  web.onVerify();
+  await Promise.all([a.expect('verify_required'), web.expect('verify_required')]);
+  assert.equal((await verify(a.ticket, '1234')).status, 404);
+  assert.equal((await pin(web.ticket)).status, 404);
+  assert.equal((await pin(a.ticket)).status, 202);
+  await a.expect('waiting');
+  assert.deepEqual(a.pins, ['0091']);
+  assert.deepEqual(records, []);
+  web.resolve({ expired: true });
+  await web.expect('expired');
+  for (const [tab, name] of [[b, 'second'], [a, 'first']]) {
+    tab.resolve({ connected: true, accountId: name, userId: name + '-peer' });
+    await tab.expect('connecting');
+    await tab.expect('connected');
+  }
+  const duplicate = await open(phone(phones[0]));
+  duplicate.resolve({ alreadyConnected: true });
+  await duplicate.expect('already_bound');
+  const expired = await open(phone(phones[1]));
+  expired.resolve({ expired: true });
+  await expired.expect('expired');
+  assert.deepEqual(records, [
+    { mobile: phones[1], accountId: 'second', senderId: 'second-peer' },
+    { mobile: phones[0], accountId: 'first', senderId: 'first-peer' },
+  ]);
 });
 
 test('the page preserves only the existing waiting heartbeat without forwarding private comments', options, async t => {

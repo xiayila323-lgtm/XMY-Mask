@@ -9,6 +9,7 @@ import { createOfficeInbox } from '../office/inbox.mjs';
 import { nativeSessionWorkspace } from './managed-turn.mjs';
 import { createOfficialWechatOutput, readNativeProof } from './official-output.mjs';
 import { guardText, logException, ownedAttachment, redactDiagnostic } from './output.mjs';
+import { recordWechatInput } from './workbench.mjs';
 
 const channel = 'openclaw-weixin';
 const prefix = 'agent:mask:' + channel + ':';
@@ -49,7 +50,7 @@ function hasWorkspace(entry, workspace) {
     workspaceModes.has(entry.permissionMode);
 }
 
-export function createOfficialWechatTurn({ stateDirectory, current, resolve, session, route, report, opc, pluginDir, renderWechatText = text => text }) {
+export function createOfficialWechatTurn({ stateDirectory, current, resolve, session, route, report, opc, workbench, pluginDir, renderWechatText = text => text }) {
   const reminders = createOfficialWechatOutput({ stateDirectory, current, resolve, activeTurn: () => undefined, report });
   const approvedReplies = new Map();
   const inbox = createOfficeInbox(stateDirectory, pluginDir);
@@ -65,7 +66,7 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
         (sessionKey && target.sessionKey !== sessionKey)) {
       throw new Error('WeChat identity does not own the native Mask session');
     }
-    return { channelId: channel, accountId, fromUserId: proof.fromUserId, sessionKey: target.sessionKey };
+    return { channelId: channel, accountId, fromUserId: proof.fromUserId, sessionKey: target.sessionKey, savedAt: proof.savedAt };
   }
 
   function sessionEntry(sessionKey) {
@@ -224,7 +225,13 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
         });
         if (!hasWorkspace(updated, workspace)) throw new Error('Native WeChat workspace was not saved');
       }
-      if (event.sendPolicy === 'allow') inbox.remember(owner, entry.sessionId, source);
+      if (event.sendPolicy === 'allow') {
+        inbox.remember(owner, entry.sessionId, source);
+        if (workbench && !event.isTailDispatch) {
+          try { recordWechatInput(workbench, owner, source); }
+          catch { logException(report, 'workbench-message', 'Could not record WeChat input'); }
+        }
+      }
       // Let OpenClaw hand the original turn to Mask for intent and capability selection.
     } catch (error) {
       logException(report, 'stock-native-admission', error);

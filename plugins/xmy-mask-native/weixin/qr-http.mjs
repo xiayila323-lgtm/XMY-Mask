@@ -3,6 +3,11 @@ import { randomBytes, randomUUID } from 'node:crypto';
 export const bindPath = '/api/mask/wechat/bind';
 const route = /^\/api\/mask\/wechat\/bind(?:\/([a-f0-9-]{36})(\/verify)?)?$/u;
 
+export function isMobileBind(body) {
+  return typeof body?.mobile === 'string' && /^(?:\+86|0086)?1[3-9]\d{9}$/u.test(body.mobile) &&
+    Object.keys(body).length === 1;
+}
+
 async function input(req) {
   let text = '';
   req.setEncoding('utf8');
@@ -17,7 +22,7 @@ async function input(req) {
 
 // Keep the authenticated request alive through confirmation and channels.start.
 // No detached task borrows an operator's authority after the response ends.
-export function createWechatBindHandler({ scope, prepare, start, connect, ttlMs = 300_000 }) {
+export function createWechatBindHandler({ scope, prepare, start, connect, workbench, ttlMs = 300_000 }) {
   const tickets = new Map();
   return async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -65,7 +70,10 @@ export function createWechatBindHandler({ scope, prepare, start, connect, ttlMs 
       try { ticket.verify(body.code); } catch { return json(409, { error: 'code_not_accepted' }); }
       return json(202, ticket.view);
     }
-    if (Object.keys(body).length) return json(400, { error: 'invalid_request' });
+    if (Object.keys(body).length && !isMobileBind(body)) return json(400, { error: 'invalid_request' });
+    if (body.mobile && !workbench?.bound) return json(503, { error: 'workbench_unavailable' });
+    // Keep the authenticated phone in this request only, never in a QR, PIN request or status.
+    const notify = body.mobile && (identity => workbench.bound({ mobile: body.mobile, ...identity }));
     const id = randomUUID();
     const controller = new AbortController();
     const deadline = AbortSignal.timeout(ttlMs);
@@ -117,7 +125,7 @@ export function createWechatBindHandler({ scope, prepare, start, connect, ttlMs 
       else if (!result.connected) emit('failed');
       else {
         emit('connecting');
-        const status = await connect(result, assertCurrent);
+        const status = await connect(result, assertCurrent, notify);
         emit(status);
       }
     } catch {

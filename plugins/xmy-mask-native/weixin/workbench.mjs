@@ -1,0 +1,279 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { readFile, readdir } from 'node:fs/promises';
+import { isAbsolute, join, relative } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
+import { redactDiagnostic } from './output.mjs';
+import { isMobileBind } from './qr-http.mjs';
+
+const digest = (...ids) => createHash('sha256').update(JSON.stringify(ids)).digest('hex');
+const robot = id => id.length <= 128 ? id : 'wx:' + digest(id);
+const backoff = [1000, 3000, 10_000, 30_000, 60_000];
+const active = row => row?.status === 'pending' || row?.status === 'bound';
+const bytes = value => Buffer.byteLength(value, 'utf8');
+const labels = new Map([['[图片]', 'image'], ['[视频]', 'video'], ['[语音]', 'voice'], ['[文件]', 'file']]);
+
+// Only this turn's original input. Never include a quoted reply, model prompt,
+// local file path or the result of a tool that later handles the message.
+export function recordWechatInput(workbench, owner, source) {
+  const raw = source.RawBody ?? source.Body;
+  const text = source.CommandBody == null || raw?.trim() === source.CommandBody ? raw : source.CommandBody;
+  const label = labels.get(text);
+  const id = source.MessageSidFull || source.MessageSid;
+  const time = source.Timestamp;
+  let items = [];
+  if (!source.ReplyToIsQuote) {
+    if (source.media?.length) items = source.media;
+    else if (source.MediaUrls?.length) items = source.MediaUrls.map(url => ({ url }));
+    else if (source.MediaUrl || source.MediaPath || label) items = [{ url: source.MediaUrl }];
+  }
+  if (!items.length) {
+    if (!label) workbench.userMessage(owner, { id, time, content: text });
+    return;
+  }
+  for (const [index, item] of items.entries()) {
+    const mime = item.contentType ?? item.kind ?? source.MediaTypes?.[index] ?? source.MediaType;
+    const type = label ?? (/^image/u.test(mime) ? 'image' : /^video/u.test(mime) ? 'video' :
+      /^(audio|voice)/u.test(mime) ? 'voice' : 'file');
+    const url = item.url ?? source.MediaUrls?.[index] ?? (index === 0 ? source.MediaUrl : undefined);
+    workbench.userMessage(owner, {
+      id: id && digest(id, index), time, type, content: !label && index === 0 ? text : undefined,
+      mediaUrl: typeof url === 'string' && /^https:\/\//iu.test(url) ? url : undefined,
+    });
+  }
+}
+
+function publicMedia(value) {
+  if (typeof value !== 'string' || bytes(value) > 2048 || !URL.canParse(value) || /[\s\\]/u.test(value)) return false;
+  const url = new URL(value);
+  return url.protocol === 'https:' && !url.username && !url.password && !value.includes('#') &&
+    ![...url.searchParams.keys()].some(key => /token|signature|credential|auth|secret|key|^sig$/iu.test(key));
+}
+
+function bodyOf({ type = 'text', content, mediaUrl }, token) {
+  const text = typeof content === 'string' ? content : '';
+  if (bytes(text) > 65535 || redactDiagnostic(text, [token]) !== text ||
+      /(?:验证码|校验码|动态口令|登录码|密码|密钥|二维码)\s*[:：为是]?\s*[a-z0-9:/_-]{4,}|^\s*\d{6}\s*$|(?:weixin|wxp):\/\/|data:image\/|-----BEGIN .*PRIVATE KEY-----/iu.test(text)) return;
+  if (['image', 'voice', 'video', 'file'].includes(type) && publicMedia(mediaUrl) && !mediaUrl.includes(token)) {
+    return { message_type: type, media_url: mediaUrl, ...(text && { content: text }) };
+  }
+  // Keep an actual caption even if the attachment has only a local path.
+  if (text.trim() && type !== 'voice') return { message_type: 'text', content: text };
+}
+
+// One ordered outbox per robot. The binding event ID also scopes a conversation
+// to one authorization. No callback request runs on the WeChat delivery path.
+export function openWorkbench({ stateDirectory, origin, token, now = Date.now, request = fetch, warn = () => {} }) {
+  if (!token || /\s/u.test(token) || new URL(origin).origin !== origin || !origin.startsWith('https://')) {
+    throw Error('Invalid workbench configuration');
+  }
+  const root = join(realpathSync(stateDirectory), 'xmy-workbench');
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const file = join(root, digest(origin) + '.sqlite');
+  const stat = lstatSync(file, { throwIfNoEntry: false });
+  if (relative(root, realpathSync(root)) || (stat && (!stat.isFile() || stat.nlink !== 1))) {
+    throw Error('Invalid workbench directory');
+  }
+  const db = new DatabaseSync(file);
+  db.exec([
+    'PRAGMA secure_delete=ON',
+    'CREATE TABLE IF NOT EXISTS links (account TEXT PRIMARY KEY, sender TEXT, saved TEXT, mobile TEXT, binding TEXT, status TEXT, changed INTEGER)',
+    'CREATE TABLE IF NOT EXISTS outbox (seq INTEGER PRIMARY KEY, account TEXT, binding TEXT, kind TEXT, body TEXT, attempt INTEGER DEFAULT 0, due INTEGER DEFAULT 0)',
+    'CREATE INDEX IF NOT EXISTS ordered ON outbox(account,seq)',
+    'CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY, binding TEXT)',
+    'CREATE INDEX IF NOT EXISTS by_binding ON seen(binding)',
+    'UPDATE outbox SET attempt=0, due=0 WHERE due=-1',
+  ].join(';'));
+  const find = db.prepare('SELECT * FROM links WHERE account=?');
+  const enqueue = db.prepare('INSERT INTO outbox(account,binding,kind,body) VALUES(?,?,?,?)');
+  const heads = db.prepare('SELECT * FROM outbox WHERE seq IN (SELECT min(seq) FROM outbox GROUP BY account) AND due BETWEEN 0 AND ? ORDER BY seq LIMIT 8');
+  const remember = db.prepare('INSERT OR IGNORE INTO seen VALUES(?,?)');
+  const remove = db.prepare('DELETE FROM outbox WHERE seq=?');
+  const retry = db.prepare('UPDATE outbox SET due=?,attempt=attempt+1 WHERE seq=?');
+  function transaction(operation) {
+    db.exec('BEGIN IMMEDIATE');
+    try { operation(); db.exec('COMMIT'); }
+    catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
+
+  function transition({ accountId, senderId, savedAt, mobile }, status) {
+    const prev = find.get(accountId);
+    const opening = status === 'bound';
+    if (!opening && (!active(prev) || prev.saved !== savedAt)) return;
+    const id = randomUUID();
+    const time = Math.max(now(), (prev?.changed ?? 0) + 1);
+    const binding = opening ? id : prev.binding;
+    const body = { mobile, robot_id: robot(accountId), status, event_id: id, event_time: time };
+    transaction(() => {
+      db.prepare('INSERT OR REPLACE INTO links VALUES(?,?,?,?,?,?,?)')
+        .run(accountId, senderId, savedAt, mobile, binding, opening ? 'pending' : status, time);
+      enqueue.run(accountId, binding, 'bind', JSON.stringify(body));
+      if (!opening) db.prepare('DELETE FROM seen WHERE binding=?').run(binding);
+    });
+  }
+
+  function bound(params) {
+    if (!isMobileBind({ mobile: params.mobile }) || typeof params.accountId !== 'string' ||
+        !/^[a-z0-9][a-z0-9._-]{0,159}$/u.test(params.accountId) ||
+        !params.senderId || !Number.isFinite(Date.parse(params.savedAt))) throw Error('Incomplete workbench binding');
+    const prev = find.get(params.accountId);
+    if (active(prev)) {
+      if (prev.saved === params.savedAt && prev.sender === params.senderId && prev.mobile.slice(-11) === params.mobile.slice(-11)) return;
+      // A fresh, verified authorization can arrive before the next reconciliation.
+      if (Date.parse(params.savedAt) <= Date.parse(prev.saved)) throw Error('Workbench binding conflict');
+      retire(prev, 'expired');
+    }
+    transition(params, 'bound');
+  }
+
+  function retire(row, status) {
+    transition({ accountId: row.account, senderId: row.sender, savedAt: row.saved, mobile: row.mobile }, status);
+  }
+
+  function userMessage(owner, item) {
+    const row = find.get(owner.accountId);
+    if (!active(row) || row.sender !== owner.fromUserId || row.saved !== owner.savedAt || !owner.sessionKey) return;
+    const time = item.time ?? now();
+    if (!Number.isSafeInteger(time) || time < row.changed || time > now() + 300_000) return;
+    const data = bodyOf(item, token);
+    if (!data) {
+      warn('Mask workbench skipped protected, oversized or unavailable message content.');
+      return;
+    }
+    const id = digest(row.binding, item.id || randomUUID());
+    const body = JSON.stringify({
+      mobile: row.mobile, robot_id: robot(row.account), conversation_id: digest(row.binding, owner.sessionKey),
+      message_id: id, role: 'user', message_time: time, ...data,
+    });
+    if (bytes(body) > 128 * 1024) return warn('Mask workbench message exceeds the request size limit.');
+    transaction(() => {
+      if (!item.id || remember.run(id, row.binding).changes) enqueue.run(row.account, row.binding, 'message', body);
+    });
+  }
+
+  // QR expiry, stopped channels and failed probes say nothing about a binding.
+  // Only an explicit stale-token signal, replaced authorization or confirmed
+  // removal from BOTH Tencent stores retires it.
+  async function reconcile(paused) {
+    const links = db.prepare("SELECT * FROM links WHERE status IN ('pending','bound')").all();
+    if (!links.length) return;
+    const dir = join(stateDirectory, 'openclaw-weixin');
+    const ids = JSON.parse(await readFile(join(dir, 'accounts.json'), 'utf8'));
+    if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string' || !id)) return;
+    const listed = new Set(ids);
+    const files = new Set(await readdir(join(dir, 'accounts')));
+    for (const row of links) {
+      const name = row.account + '.json';
+      let status;
+      if (!listed.has(row.account) && !files.has(name)) status = 'unbound';
+      else if (paused?.(row.account, row.saved)) status = 'expired';
+      else if (listed.has(row.account) && files.has(name)) {
+        try {
+          const auth = JSON.parse(await readFile(join(dir, 'accounts', name), 'utf8'));
+          if (auth.userId && auth.savedAt && (auth.userId !== row.sender || auth.savedAt !== row.saved)) status = 'expired';
+        } catch { continue; }
+      }
+      if (status) retire(row, status);
+    }
+  }
+
+  async function deliver(row, signal) {
+    let status, result;
+    try {
+      const timeout = AbortSignal.timeout(10_000);
+      const response = await request(origin + '/api/mask/robot/' + row.kind, {
+        method: 'POST', redirect: 'error', signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
+        headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json; charset=utf-8' },
+        body: row.body,
+      });
+      status = response.status;
+      if (status === 200) result = await response.json();
+      else await response.body?.cancel();
+    } catch { /* Never log the remote error, headers, body or mobile. */ }
+    if (signal?.aborted) return;
+    const opening = row.kind === 'bind' && JSON.parse(row.body).status === 'bound';
+    // A rejected phone or a conflicting owner must never accrue a chat backlog.
+    const refused = opening && [400, 404, 409, 413, 415, 422].includes(status);
+    if (!refused && (result?.ok !== true || (row.kind === 'bind' && typeof result.applied !== 'boolean'))) {
+      const delay = (!status || status >= 500 || [200, 408, 429].includes(status)) && backoff[row.attempt];
+      retry.run(delay ? now() + delay : -1, row.seq);
+      if (!delay) warn('Mask workbench ' + row.kind + ' pending after ' + (status ?? 'network failure') + '.');
+      return;
+    }
+    transaction(() => {
+      remove.run(row.seq);
+      if (opening) {
+        db.prepare("UPDATE links SET status=? WHERE binding=? AND status='pending'")
+          .run(result?.applied ? 'bound' : 'stale', row.binding);
+        if (!result?.applied) {
+          db.prepare('DELETE FROM outbox WHERE binding=?').run(row.binding);
+          db.prepare('DELETE FROM seen WHERE binding=?').run(row.binding);
+          warn('Mask workbench binding not applied (HTTP ' + status + '). No dependent messages sent.');
+        }
+      }
+    });
+  }
+
+  let running;
+  async function drain(signal) {
+    while (!signal?.aborted) {
+      const rows = heads.all(now());
+      if (!rows.length) break;
+      await Promise.all(rows.map(row => deliver(row, signal)));
+    }
+  }
+  return {
+    bound, userMessage, reconcile,
+    flush(signal) { return running ??= drain(signal).finally(() => { running = undefined; }); },
+    close: () => db.close(),
+  };
+}
+
+// Tool discovery also registers the plugin. Only a running service owns a store.
+const services = new Map();
+export function registerWorkbench(api, { stateDirectory, stockPackage }, env = process.env) {
+  const { MASK_WORKBENCH_ORIGIN: origin, MASK_WORKBENCH_TOKEN_FILE: file } = env;
+  if (!origin && !file) return;
+  if (!file || !isAbsolute(file) || !origin?.startsWith('https://') || !URL.canParse(origin) || new URL(origin).origin !== origin) {
+    api.logger.warn('Mask workbench configuration unavailable. Check the HTTPS origin and token file.');
+    return;
+  }
+  const key = digest(stateDirectory, origin);
+  let store;
+  api.registerService({
+    id: 'xmy-mask-workbench', apiVersion: 2,
+    start({ scheduler, logger }) {
+      try {
+        store = openWorkbench({ stateDirectory, origin, token: readFileSync(file, 'utf8').trim(),
+          warn: text => logger.warn(text) });
+      } catch {
+        logger.warn('Mask workbench offline. Check the token file and private state directory.');
+        return;
+      }
+      services.set(key, store);
+      scheduler.schedule({ id: 'callbacks', delayMs: 0, everyMs: 1000, async run() {
+        try { await store.flush(scheduler.signal); }
+        catch { logger.warn('Mask workbench delivery queue unavailable.'); }
+      } });
+      scheduler.schedule({ id: 'bindings', delayMs: 0, everyMs: 60_000, async run() {
+        try {
+          const guard = stockPackage && await import(pathToFileURL(join(stockPackage, 'dist/src/api/session-guard.js'))).catch(() => null);
+          // Tencent 2.4.10 keeps a one-hour stale-token pause by account ID.
+          // A pause from a previous login does not invalidate a newer login.
+          await store.reconcile((id, saved) => guard?.isSessionPaused(id) &&
+            Date.now() + guard.getRemainingPauseMs(id) - 3600_000 >= Date.parse(saved));
+        } catch { logger.warn('Mask workbench could not verify WeChat account status.'); }
+      } });
+    },
+    stop() {
+      if (services.get(key) === store) services.delete(key);
+      store?.close();
+      store = undefined;
+    },
+  });
+  return {
+    get bound() { return services.get(key)?.bound; },
+    userMessage(owner, item) { services.get(key)?.userMessage(owner, item); },
+  };
+}
