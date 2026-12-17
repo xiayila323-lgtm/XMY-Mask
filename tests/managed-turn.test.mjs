@@ -19,12 +19,11 @@ test('local coaching resources are shared without OPC and working drafts remain 
     const turn = projectManagedMaskTurn(config, { accountId, principalId: accountId }, state);
     const [skills] = turn.skills.load.extraDirs;
     assert.equal(skills, shared);
-    for (const name of ['xmy-channel-sales', 'xmy-mentor-90d']) {
+    for (const name of ['xmy-channel-sales', 'xmy-mentor-90d', 'xmy-office']) {
       assert.ok(readFileSync(join(skills, name, 'SKILL.md'), 'utf8').includes('name: ' + name));
     }
-    for (const file of ['references/plan.md', 'scripts/plan_docx.py']) {
-      assert.ok(existsSync(join(skills, 'xmy-mentor-90d', file)));
-    }
+    const plan = readFileSync(join(skills, 'xmy-mentor-90d', 'references', 'plan.md'), 'utf8');
+    assert.ok(plan.includes('xmy-office'));
     const draft = join(turn.agents.entries.mask.workspace, 'plan.md');
     writeFileSync(draft, accountId);
     return draft;

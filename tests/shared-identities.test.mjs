@@ -31,8 +31,10 @@ test('the native Mask plugin can load from an isolated package snapshot', async 
   assert.equal(plugin.id, 'xmy-mask-native');
   assert.equal(typeof plugin.register, 'function');
   const { runOffice } = await import(pathToFileURL(join(snapshot, 'office', 'tool.mjs')).href);
-  const rendered = await runOffice({ input: { format: 'docx', title: '样稿', sections: [{ heading: '结果', text: '通过' }] } }, packageRoot);
-  assert.equal(Buffer.from(rendered.data).subarray(0, 2).toString(), 'PK');
+  for (const [format, prefix] of [['docx', 'PK'], ['pdf', '%PDF-']]) {
+    const rendered = await runOffice({ input: { format, title: '样稿', sections: [{ heading: '结果', text: '通过' }] } }, packageRoot);
+    assert.equal(Buffer.from(rendered.data).subarray(0, prefix.length).toString(), prefix);
+  }
 });
 
 function setup(t, { managedAccountIds, routeFor } = {}) {

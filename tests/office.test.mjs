@@ -60,6 +60,39 @@ test('Word emits editable paragraphs, a table and a footer, PDF embeds Chinese f
   assert.match(pdf.toString('latin1'), /%%EOF\s*$/u);
 });
 
+test('mentor reviews and updated action plans share the Word tool without replacing earlier drafts', async t => {
+  const { create, root, call } = fixture(t);
+  const base = { title: '周末经营复盘', format: 'docx' };
+  const review = await create({ ...base, sections: [{ heading: '现场反馈', text: '三位家长到场。' }] });
+  const [first] = readdirSync(root);
+  const original = await verifiedZip(review);
+  assert.doesNotMatch(await original.file('word/document.xml').async('string'), /<w:tbl>|90天/u);
+  const plan = await create({ ...base, sections: [
+    { heading: '已有资源', headers: ['器材', '场地'], rows: [['手机 & 支架', '<室外> | 室内']] },
+    { heading: '本周安排', headers: ['时间', '动作'], rows: [['周六', '教家长拍照'], ['收到反馈后', '确认意愿']] },
+    { heading: '本次指标', headers: ['利润', '预算（元）', '活动'], rows: [['未提供', 0, '1 场']] },
+  ] });
+  const zip = await verifiedZip(plan);
+  const xml = await zip.file('word/document.xml').async('string');
+  assert.equal(xml.match(/<w:tblHeader\/>/gu)?.length, 3);
+  const body = await extract(plan, 'docx', require);
+  for (const value of ['手机 & 支架\t<室外> | 室内', '收到反馈后\t确认意愿', '未提供\t0\t1 场']) assert.ok(body.includes(value));
+  assert.equal((await call({ ...base, sections: [{ heading: '空章节' }] })).code, 'invalid_input');
+  assert.equal(readdirSync(root).length, 2);
+  assert.deepEqual(readFileSync(join(root, first)), review);
+});
+
+test('long Chinese PDF tables flow across pages and user text cannot become a file or link', async t => {
+  const { create } = fixture(t);
+  const pdf = await create({ format: 'pdf', title: '活动回访', sections: [{
+    heading: '客户反馈', headers: ['来源', '备注'],
+    rows: [['https://example.invalid/', '跨页文本'.repeat(1000)], ['周末', '末行']],
+  }] });
+  const bytes = pdf.toString('latin1');
+  assert.ok(bytes.match(/\/Type \/Page\b/gu)?.length >= 2);
+  assert.doesNotMatch(bytes, /\/(URI|EmbeddedFile)\b/u);
+});
+
 test('PowerPoint keeps slide notes, editable chart data, and all rows across pages', async t => {
   const { create } = fixture(t);
   const deck = await create({ ...input, format: 'pptx', sections: [
@@ -81,6 +114,7 @@ test('Excel supports separate sheets and cached totals, text stays literal acros
   const sections = [
     { ...table, totals: ['成交额'] },
     { ...table, heading: '季度明细', rows: [['=2+3', -15], ['001', null]] },
+    { heading: '空列对齐', headers: ['姓名', '电话', '备注', '人数'], rows: [['示例', null, null, 0]] },
   ];
   const xlsx = await create({ ...input, format: 'xlsx', sections });
   const zip = await verifiedZip(xlsx);
@@ -92,6 +126,7 @@ test('Excel supports separate sheets and cached totals, text stays literal acros
   assert.match(text, /合计\t400\.5/u);
   assert.match(text, /季度明细 \(2\)/u);
   assert.match(text, /=2\+3\t-15/u);
+  assert.match(text, /示例\t\t\t0/u);
   const csv = await create({ title: '表', format: 'csv', sections: [sections[1]] });
   assert.equal(csv.toString(), '\uFEFF"月份","成交额"\r\n"\'=2+3","-15"\r\n"001",""\r\n');
   const md = await create({ ...input, format: 'md' });

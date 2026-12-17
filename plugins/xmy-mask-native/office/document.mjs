@@ -1,5 +1,3 @@
-import { buffer } from 'node:stream/consumers';
-
 const ink = '183449';
 const teal = '096C62';
 const muted = '506B7B';
@@ -63,115 +61,42 @@ function word({ title, subtitle, sections }, require) {
   }));
 }
 
-// PDFKit's automatic tables clip a cell taller than a page. Split by measured lines instead.
-function pdfTable(doc, section, width) {
-  const { data, widths } = tableData(section, Math.floor(width));
-  const left = doc.page.margins.left;
-  const bottom = doc.page.maxY();
-  const step = 15;
-  const pad = 5;
-  doc.font('bold').fontSize(9.5);
-  function wrap(row) {
-    const cells = row.map((value, col) => {
-      const lines = [];
-      for (const text of paragraphs(value)) {
-        let line = '', used = 0;
-        for (const char of text) {
-          const advance = doc.widthOfString(char);
-          if (line && used + advance > widths[col] - 2 * pad) {
-            lines.push(line);
-            line = '';
-            used = 0;
-          }
-          line += char;
-          used += advance;
-        }
-        lines.push(line);
-      }
-      return lines;
-    });
-    return { cells, count: Math.max(...cells.map(lines => lines.length)) };
-  }
-  let y = doc.y;
-  const height = n => step * n + 2 * pad;
-  const capacity = () => Math.floor((bottom - y - 2 * pad) / step);
-  function draw(row, index, start, count) {
-    doc.rect(left, y, width, height(count)).fill('#' + cellFill(index));
-    doc.font(index ? 'normal' : 'bold').fillColor(index ? '#' + ink : '#FFFFFF');
-    let x = left;
-    row.cells.forEach((lines, col) => {
-      lines.slice(start, start + count).forEach((line, i) => {
-        doc.text(line, x + pad, y + pad + step * i, { lineBreak: false });
-      });
-      x += widths[col];
-    });
-    y += height(count);
-  }
-  const header = wrap(data[0]);
-  doc.font('normal');
-  const first = wrap(data[1]);
-  const pageHeight = bottom - doc.page.margins.top;
-  const repeat = height(header.count) + height(1) <= pageHeight;
-  function nextPage(index) {
-    doc.addPage();
-    y = doc.y;
-    if (index && repeat) draw(header, 0, 0, header.count);
-  }
-  const minRowHeight = height(header.count) + height(first.count) <= pageHeight ? height(first.count) : height(1);
-  if (bottom - y < height(header.count) + minRowHeight && doc.y > doc.page.margins.top) nextPage(0);
-  data.forEach((values, index) => {
-    const row = index === 0 ? header : index === 1 ? first : wrap(values);
-    if (index && row.count > capacity() && height(row.count) + height(header.count) <= pageHeight) nextPage(index);
-    for (let start = 0; start < row.count;) {
-      if (capacity() < 1) nextPage(index);
-      const count = Math.min(capacity(), row.count - start);
-      draw(row, index, start, count);
-      start += count;
-    }
-  });
-  doc.x = left;
-  doc.y = y + 8;
-}
-
 function pdf({ title, subtitle, sections }, require) {
-  const PDFDocument = require('pdfkit');
-  const doc = new PDFDocument({ size: 'A4', margin: 48, bufferPages: true, info: { Title: title } });
-  doc.registerFont('normal', require.resolve('@expo-google-fonts/noto-sans-sc/400Regular/NotoSansSC_400Regular.ttf'));
-  doc.registerFont('bold', require.resolve('@expo-google-fonts/noto-sans-sc/700Bold/NotoSansSC_700Bold.ttf'));
-  const left = doc.page.margins.left;
-  const width = doc.page.width - 2 * left;
-  const bottom = doc.page.maxY();
-  function add(text, size, color, bold = false, bullet = false) {
-    const inset = bullet ? 14 : 0;
-    doc.font(bold ? 'bold' : 'normal').fontSize(size).fillColor('#' + color);
-    const options = { width: width - inset, lineGap: 2.5 };
-    const need = bold ? doc.heightOfString(text, options) + 24 : doc.currentLineHeight(true) + options.lineGap;
-    if (doc.y + need > bottom && doc.y > doc.page.margins.top) doc.addPage();
-    if (bullet) doc.circle(left + 4, doc.y + 9, 1.8).fill('#' + teal).fillColor('#' + color);
-    doc.text(text, left + inset, doc.y, options);
-    doc.y += 6;
-  }
-  add(title, 23, ink, true);
-  if (subtitle) add(subtitle, 11.5, muted);
+  const pdfmake = require('pdfmake');
+  const fonts = {
+    normal: require.resolve('@expo-google-fonts/noto-sans-sc/400Regular/NotoSansSC_400Regular.ttf'),
+    bold: require.resolve('@expo-google-fonts/noto-sans-sc/700Bold/NotoSansSC_700Bold.ttf'),
+  };
+  // Only the two bundled typefaces are resources. User input is plain text, never a document definition.
+  pdfmake.setUrlAccessPolicy(() => false);
+  pdfmake.setLocalAccessPolicy(path => path === fonts.normal || path === fonts.bold);
+  pdfmake.addFonts({ Noto: fonts });
+
+  const content = [{ text: title, fontSize: 23, bold: true, marginBottom: 6 }];
+  if (subtitle) content.push({ text: subtitle, color: '#' + muted, marginBottom: 6 });
   for (const section of sections) {
-    if (section.heading) {
-      doc.y += 8;
-      add(section.heading, 15, teal, true);
-    }
-    if (section.text) add(section.text, 11, ink);
-    for (const item of section.bullets ?? []) add(item, 11, ink, false, true);
-    if (section.headers?.length) pdfTable(doc, section, width);
+    const { heading, text, bullets, headers } = section;
+    content.push({ text: heading, fontSize: 15, color: '#' + teal, bold: true, margin: [0, 8, 0, 6] });
+    if (text) content.push({ text, marginBottom: 6 });
+    if (bullets?.length) content.push({ ul: bullets, marginBottom: 6 });
+    if (!headers?.length) continue;
+    const { data, widths } = tableData(section, 499 - headers.length * 10); // A4 content width minus cell padding
+    data[0] = data[0].map(text => ({ text, bold: true, color: '#FFFFFF' }));
+    content.push({
+      table: { headerRows: 1, widths, body: data }, fontSize: 9.5, marginBottom: 8,
+      layout: {
+        fillColor: row => '#' + cellFill(row), hLineWidth: () => 0, vLineWidth: () => 0,
+        paddingLeft: () => 5, paddingRight: () => 5, paddingTop: () => 5, paddingBottom: () => 5,
+      },
+    });
   }
-  const { count } = doc.bufferedPageRange();
-  for (let i = 0; i < count; i++) {
-    doc.switchToPage(i);
-    doc.moveTo(left, bottom + 10).lineTo(left + width, bottom + 10).lineWidth(0.5).stroke('#C6D9D7');
-    const page = (i + 1) + ' / ' + count;
-    doc.font('normal').fontSize(9).fillColor('#' + muted);
-    doc.text(page, left + width - doc.widthOfString(page), bottom + 16, { lineBreak: false });
-  }
-  doc.end();
-  return buffer(doc);
+  return pdfmake.createPdf({
+    content, info: { title }, pageSize: 'A4', pageMargins: [48, 48, 48, 48],
+    defaultStyle: { font: 'Noto', fontSize: 11, color: '#' + ink, lineHeight: 1.13, wordBreak: 'break-all' },
+    footer: (page, count) => ({
+      text: page + ' / ' + count, alignment: 'right', margin: [48, 14, 48, 0], fontSize: 9, color: '#' + muted,
+    }),
+  }).getBuffer();
 }
 
 export async function document(input, require) {
