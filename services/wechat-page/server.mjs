@@ -90,7 +90,10 @@ export function createWechatPage({ gatewayUrl, token, renderQr,
     try {
       const reply = await fetch(endpoint, { method: 'POST', headers: { ...auth, Accept: 'text/event-stream' }, signal, redirect: 'error' });
       if (!reply.ok || !reply.headers.get('content-type')?.startsWith('text/event-stream')) return end(res, 502);
-      for await (const { event, value } of events(reply.body)) {
+      const keepAlive = () => {
+        if (res.headersSent && !res.destroyed) res.write(': waiting\n\n');
+      };
+      for await (const { event, value } of events(reply.body, keepAlive)) {
         signal.throwIfAborted();
         if (event === 'qr' && !tickets.has(ticket)) {
           if (!/^[0-9a-f-]{36}$/u.test(value.id) || !value.bindKey || !Number.isFinite(Date.parse(value.expiresAt))) break;

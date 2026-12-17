@@ -133,6 +133,21 @@ test('bad public origins stop startup before serving requests', () => {
   }
 });
 
+test('the page preserves only the existing waiting heartbeat without forwarding private comments', options, async t => {
+  const id = randomUUID();
+  const qr = { id, bindKey: 'fixture-secret', qrContent: 'private-qr', expiresAt: new Date().toISOString() };
+  const gatewayUrl = await listen(t, createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write('event: qr\ndata: ' + JSON.stringify(qr) + '\n\n: fixture-secret\n\n: wait');
+    res.end('ing\n\nevent: status\ndata: ' + JSON.stringify({ id, status: 'expired' }) + '\n\n');
+  }));
+  const origin = await listen(t, createWechatPage({ gatewayUrl, token: 'fixture-secret', renderQr: () => 'image' }));
+  const reply = await fetch(origin + bindPath, { method: 'POST', headers: { origin, 'X-Mask-Page': '1' } });
+  const stream = await reply.text();
+  assert.match(stream, /event: qr\ndata: .+\n\n: waiting\n\nevent: status\ndata: \{"status":"expired"\}/u);
+  assert.doesNotMatch(stream, privateFields);
+});
+
 test('loading the page and rejecting foreign origins or arbitrary paths never starts login', options, async t => {
   const { request, origin, pending } = await fixture(t);
   const page = await request('/', { method: 'GET' });
