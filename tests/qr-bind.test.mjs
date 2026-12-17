@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { createMaskConnector, registerWechatBind } from '../plugins/xmy-mask-native/weixin/qr-bind.mjs';
 import { createOfficialWechatTurn } from '../plugins/xmy-mask-native/weixin/official-turn.mjs';
+import { openWorkbench } from '../plugins/xmy-mask-native/weixin/workbench.mjs';
 import { loadWechatRole, nativeSessionWorkspace } from '../plugins/xmy-mask-native/weixin/managed-turn.mjs';
 
 const channel = 'openclaw-weixin';
@@ -140,14 +141,137 @@ test('parallel scans preserve old routes and attach independent first messages t
   assert.notEqual(paths[0], paths[1]);
 });
 
-test('existing bot ID, same sender and concurrent duplicate scans cannot replace an account', async t => {
+test('confirmed renewal of the same bot and sender uses the new token and the original workspace', async t => {
+  const { deps, root, route, mutations } = await fixture(t);
+  const id = 'old-im-bot';
+  const old = login('old');
+  const next = { ...old, botToken: 'fixture-renewed' };
+  const workspace = nativeSessionWorkspace(deps.current(), deps.stateDirectory, route('old').sessionKey, true);
+  const keep = [join(root, 'accounts/other-im-bot.json'), join(root, 'accounts.json'),
+    join(root, 'accounts/old-im-bot.context-tokens.json'), join(root, 'accounts/old-im-bot.sync.json'),
+    join(workspace, 'notes.txt')];
+  for (const path of keep.slice(2)) writeFileSync(path, 'unchanged');
+  const before = keep.map(path => readFileSync(path));
+  const calls = [], records = [];
+  const connect = createMaskConnector({ ...deps,
+    async rpc(method, params) {
+      if (method !== 'channels.status') {
+        assert.equal(params.accountId, id);
+        calls.push([method, deps.accounts.loadWeixinAccount(id).token]);
+      }
+      if (method === 'channels.stop') return { stopped: true };
+      return deps.rpc(method, params);
+    },
+  });
+  const scan = () => connect(next, check, row => records.push(row));
+  assert.deepEqual(await Promise.all([scan(), scan()]), ['connected', 'already_bound']);
+  assert.deepEqual(calls, [['channels.stop', old.botToken], ['channels.start', next.botToken]]);
+  const saved = deps.accounts.loadWeixinAccount(id);
+  assert.equal(saved.token, next.botToken);
+  assert.deepEqual(records, [{ accountId: id, senderId: old.userId, savedAt: saved.savedAt }]);
+  assert.deepEqual(keep.map(path => readFileSync(path)), before);
+  assert.equal(nativeSessionWorkspace(deps.current(), deps.stateDirectory, route('old').sessionKey), workspace);
+  assert.equal(mutations.length, 0);
+});
+
+test('a retired bot with retained proof can rejoin only for its original sender', async t => {
+  const { deps, root } = await fixture(t);
+  const id = 'old-im-bot';
+  const previous = deps.accounts.loadWeixinAccount(id);
+  deps.accounts.unregisterWeixinAccountId(id);
+  const expired = [];
+  const connect = createMaskConnector({ ...deps, workbench: { expired: row => expired.push(row) },
+    async rpc(method, params) {
+      if (method === 'channels.status') return { channelAccounts: { [channel]:
+        deps.accounts.listIndexedWeixinAccountIds().map(accountId => ({ accountId, configured: true, running: true })) } };
+      return deps.rpc(method, params);
+    },
+  });
+  const next = { ...login('old'), botToken: 'fixture-renewed' };
+  assert.equal(await connect({ ...next, userId: login('other').userId }, check), 'already_bound');
+  assert.deepEqual(deps.accounts.loadWeixinAccount(id), previous);
+  assert.equal(await connect(next, check), 'connected');
+  assert.deepEqual(deps.accounts.listIndexedWeixinAccountIds(), ['other-im-bot', id]);
+  assert.equal(deps.accounts.loadWeixinAccount(id).token, next.botToken);
+  assert.deepEqual(expired, [{ accountId: id, senderId: previous.userId, savedAt: previous.savedAt }]);
+  assert.ok(existsSync(join(root, 'accounts/other-im-bot.json')));
+});
+
+test('unchanged credentials and concurrent duplicate scans cannot replace an account', async t => {
   const { deps, started, mutations, connect } = await fixture(t);
-  assert.equal(await connect({ ...login('old'), botToken: 'changed' }, check), 'already_bound');
+  assert.equal(await connect(login('old'), check), 'already_bound');
   assert.equal(await connect({ ...login('new'), userId: login('old').userId }, check), 'already_bound');
   assert.equal(deps.accounts.loadWeixinAccount('old-im-bot').token, login('old').botToken);
   assert.equal(mutations.length, 0);
   assert.deepEqual(await Promise.all([connect(login('new'), check), connect(login('new'), check)]), ['connected', 'already_bound']);
   assert.deepEqual(started, ['new-im-bot']);
+});
+
+test('a renewal cannot claim success if the previous listener still runs or the new one fails', async t => {
+  const { deps } = await fixture(t);
+  const old = login('old'), next = { ...old, botToken: 'fixture-fresh' };
+  const events = [];
+  let allowStop = false;
+  const connect = createMaskConnector({ ...deps,
+    async rpc(method, params) {
+      if (method === 'channels.status') return deps.rpc(method, params);
+      assert.equal(params.accountId, 'old-im-bot');
+      events.push(method);
+      if (method === 'channels.stop') return { stopped: allowStop };
+      return { started: false };
+    },
+  });
+  const scan = () => connect(next, check, () => events.push('bound'));
+  assert.equal(await scan(), 'activation_unconfirmed');
+  assert.equal(deps.accounts.loadWeixinAccount('old-im-bot').token, old.botToken);
+  allowStop = true;
+  assert.equal(await scan(), 'activation_unconfirmed');
+  assert.deepEqual(events, ['channels.stop', 'channels.stop', 'channels.start']);
+});
+
+test('a concurrent change during stop preserves the newer grant and restores just that listener', async t => {
+  const { deps, started } = await fixture(t);
+  const old = login('old');
+  const connect = createMaskConnector({ ...deps,
+    async rpc(method, params) {
+      if (method !== 'channels.stop') return deps.rpc(method, params);
+      deps.accounts.saveWeixinAccount(params.accountId, { userId: old.userId, token: 'fixture-latest' });
+      return { stopped: true };
+    },
+  });
+  assert.equal(await connect({ ...old, botToken: 'fixture-late' }, check), 'storage_unconfirmed');
+  assert.deepEqual(started, ['old-im-bot']);
+  assert.equal(deps.accounts.loadWeixinAccount('old-im-bot').token, 'fixture-latest');
+});
+
+test('same bot reauthorization orders workbench events and never gives an old phone the new messages', async t => {
+  const { deps } = await fixture(t);
+  const id = 'old-im-bot', old = login('old');
+  const events = [];
+  const wb = openWorkbench({ stateDirectory: deps.stateDirectory, origin: 'https://workbench.example.invalid',
+    token: 'fixture-only', request: async (_, init) => {
+      const data = JSON.parse(init.body);
+      events.push([data.status ?? data.role, data.mobile]);
+      return Response.json({ ok: true, applied: true });
+    } });
+  try {
+    const first = '139' + '0'.repeat(8), second = '138' + '0'.repeat(8);
+    const proof = { accountId: id, senderId: old.userId, savedAt: deps.accounts.loadWeixinAccount(id).savedAt };
+    wb.bound({ ...proof, mobile: first });
+    await wb.flush();
+    const connect = createMaskConnector({ ...deps, workbench: wb,
+      rpc: async (method, params) => method === 'channels.stop' ? { stopped: true } : deps.rpc(method, params),
+    });
+    const notify = row => wb.bound({ ...row, mobile: second });
+    assert.equal(await connect({ ...old, botToken: 'new-grant' }, check, notify), 'connected');
+    await wb.flush();
+    const send = savedAt => wb.userMessage({ accountId: id, fromUserId: old.userId, sessionKey: 'dm:old', savedAt },
+      { time: Date.now() + 50, content: 'hello' });
+    send(proof.savedAt);
+    send(deps.accounts.loadWeixinAccount(id).savedAt);
+    await wb.flush();
+    assert.deepEqual(events, [['bound', first], ['expired', first], ['bound', second], ['user', second]]);
+  } finally { wb.close(); }
 });
 
 test('confirmed replacement retires only the expired bot after the new one runs, without deleting private state', async t => {

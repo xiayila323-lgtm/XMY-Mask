@@ -120,7 +120,8 @@ test('a mobile ticket requires a configured workbench and accepts no authority o
 });
 
 test('parallel binds isolate QR, PIN, status and final credentials', options, async t => {
-  const { open, request, calls } = await fixture(t);
+  const log = [];
+  const { open, request, calls } = await fixture(t, { logger: { info: line => log.push(line) } });
   const [a, b] = await Promise.all([open(), open()]);
   assert.notEqual(a.id, b.id);
   a.onVerify();
@@ -145,6 +146,9 @@ test('parallel binds isolate QR, PIN, status and final credentials', options, as
   assert.deepEqual(calls, [raw]);
   b.resolve({ alreadyConnected: true });
   await b.expect('already_bound');
+  assert.deepEqual(calls, [raw]);
+  assert.deepEqual(log, ['Mask WeChat QR provider=confirmed result=connected',
+    'Mask WeChat QR provider=binded_redirect result=already_bound']);
 });
 
 test('provider errors are redacted and cannot trigger binding', options, async t => {

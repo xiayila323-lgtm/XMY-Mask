@@ -22,7 +22,7 @@ async function input(req) {
 
 // Keep the authenticated request alive through confirmation and channels.start.
 // No detached task borrows an operator's authority after the response ends.
-export function createWechatBindHandler({ scope, prepare, start, connect, workbench, ttlMs = 300_000 }) {
+export function createWechatBindHandler({ scope, prepare, start, connect, workbench, logger, ttlMs = 300_000 }) {
   const tickets = new Map();
   return async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -97,7 +97,7 @@ export function createWechatBindHandler({ scope, prepare, start, connect, workbe
         res.write('event: status\ndata: ' + JSON.stringify(view) + '\n\n');
       }
     }
-    let heartbeat;
+    let heartbeat, provider = 'waiting';
     try {
       const started = performance.now();
       const login = await start({ signal, onVerify: () => emit('verify_required') });
@@ -120,10 +120,13 @@ export function createWechatBindHandler({ scope, prepare, start, connect, workbe
       const result = await login.result;
       delete ticket.verify;
       await assertCurrent();
-      if (result.alreadyConnected) emit('already_bound');
-      else if (result.expired) emit('expired');
+      if (result.alreadyConnected) {
+        provider = 'binded_redirect';
+        emit('already_bound');
+      } else if (result.expired) emit('expired');
       else if (!result.connected) emit('failed');
       else {
+        provider = 'confirmed';
         emit('connecting');
         const status = await connect(result, assertCurrent, notify);
         emit(status);
@@ -138,6 +141,8 @@ export function createWechatBindHandler({ scope, prepare, start, connect, workbe
       delete ticket.verify;
       if (tickets.has(id)) setTimeout(() => tickets.delete(id), ttlMs).unref();
       if (!res.writableEnded && !res.destroyed) res.end();
+      // Only fixed status codes. Never include login data or upstream errors.
+      logger?.info?.(`Mask WeChat QR provider=${provider} result=${view.status}`);
     }
     return true;
   };
