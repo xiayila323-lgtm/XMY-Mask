@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module';
-import { isAbsolute, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { registerWechatBind } from './weixin/qr-bind.mjs';
 import { createColumbusPosterLookup, readColumbusToken } from './columbus.mjs';
@@ -177,6 +177,7 @@ function registerShared(api, config) {
     };
     stock = createOfficialWechatTurn({
       stateDirectory, current, resolve,
+      pluginDir: api.config.plugins?.load?.paths?.find(p => isAbsolute(p) && basename(p) === 'xmy-mask-native'),
       session: api.runtime.agent.session,
       route: resolveAgentRoute,
       report: privateReporter(config.outputGuard?.directory ?? join(stateDirectory, 'private-output')),
@@ -220,6 +221,7 @@ function registerShared(api, config) {
 
   if (config.proactive) registerReminders(api, resolve, renderWechatText);
   const names = ['xmy_mask_capabilities', 'xmy_mask_dispatch', 'xmy_mask_memory', 'xmy_mask_files'];
+  if (stock) names.push('xmy_mask_office', 'xmy_mask_office_read');
   if (config.proactive) names.push('xmy_mask_notifications');
   api.registerTool({ contextVersion: 2, create(context) {
     if (context.agentId !== 'mask' || context.messageChannel !== channel || !context.sessionKey) return null;
@@ -235,6 +237,7 @@ function registerShared(api, config) {
       const tools = createPersonalTools(stateDirectory, owner, {
         ...context, requesterSenderId: owner.fromUserId, assertInvocationCurrent: assertCurrent,
       });
+      tools.push(...stock.officeTools(owner, context, assertCurrent));
       const identity = resolve(current(context), owner);
       const assertBusiness = () => {
         assertCurrent();

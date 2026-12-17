@@ -93,7 +93,8 @@ test('WeChat management boundaries leave native business tools, local learning a
     assert.equal(call('exec', { host: 'sandbox' }), undefined);
     for (const name of ['read', 'edit', 'write', 'pdf', 'code_execution', 'web_search', 'browser', 'image_generate',
       'view_image', 'skills_read', 'skill_workshop', 'personal_instructions', 'xmy_mask_memory', 'xmy_mask_files',
-      'xmy_mask_capabilities', 'xmy_mask_dispatch', 'xmy_mask_notifications', 'message', 'session_status']) {
+      'xmy_mask_capabilities', 'xmy_mask_dispatch', 'xmy_mask_notifications', 'xmy_mask_office', 'xmy_mask_office_read',
+      'message', 'session_status']) {
       assert.equal(call(name), undefined, name);
     }
     assert.equal(call('sessions_history', { sessionKey: key('two') }).block, true);

@@ -4,6 +4,8 @@ import { extname, isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readColumbusToken } from '../columbus.mjs';
 import { trustedDelivery } from '../personal-data.mjs';
+import { createOfficeTool } from '../office/tool.mjs';
+import { createOfficeInbox } from '../office/inbox.mjs';
 import { nativeSessionWorkspace } from './managed-turn.mjs';
 import { createOfficialWechatOutput, readNativeProof } from './official-output.mjs';
 import { guardText, logException, ownedAttachment, redactDiagnostic } from './output.mjs';
@@ -47,9 +49,10 @@ function hasWorkspace(entry, workspace) {
     workspaceModes.has(entry.permissionMode);
 }
 
-export function createOfficialWechatTurn({ stateDirectory, current, resolve, session, route, report, opc, renderWechatText = text => text }) {
+export function createOfficialWechatTurn({ stateDirectory, current, resolve, session, route, report, opc, pluginDir, renderWechatText = text => text }) {
   const reminders = createOfficialWechatOutput({ stateDirectory, current, resolve, activeTurn: () => undefined, report });
   const approvedReplies = new Map();
+  const inbox = createOfficeInbox(stateDirectory, pluginDir);
 
   const routeFor = (config, accountId, fromUserId) =>
     route({ cfg: config, channel, accountId, peer: { kind: 'direct', id: fromUserId } });
@@ -67,6 +70,39 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
 
   function sessionEntry(sessionKey) {
     return session.getSessionEntryAsync({ agentId: 'mask', sessionKey, readConsistency: 'latest' });
+  }
+
+  function officeTools(owner, context, assertCurrent) {
+    let sessionId = context.sessionId;
+    async function workspace(writing = true) {
+      const entry = await sessionEntry(owner.sessionKey);
+      assertCurrent();
+      const root = nativeSessionWorkspace(current(context), stateDirectory, owner.sessionKey);
+      sessionId ??= entry?.sessionId;
+      if (!sessionId || entry?.sessionId !== sessionId || !hasWorkspace(entry, root) ||
+          (writing && (entry.permissionMode === 'read-only' || !trustedDelivery(owner, context)))) {
+        throw new Error('Office delivery requires the current writable WeChat session');
+      }
+      return root;
+    }
+    const writer = createOfficeTool({
+      pluginDir, workspace,
+      async submit(mediaUrl, signal) {
+        ownedAttachment(stateDirectory, undefined, mediaUrl, await workspace());
+        signal?.throwIfAborted();
+        try {
+          await context.delivery.send({ mediaUrl });
+          return 'submitted';
+        } catch {
+          logException(report, 'office-delivery', 'WeChat submission unconfirmed');
+          return 'unconfirmed';
+        }
+      },
+    });
+    return [writer, inbox.reader(owner, async () => {
+      await workspace(false);
+      return sessionId;
+    })];
   }
 
   async function deliverOpcResult(result, owner, context, assertCurrent, signal) {
@@ -182,7 +218,7 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
       return stop();
     }
     try {
-      pairedIdentity(source.AccountId, source.From, key, context.cfg);
+      const owner = pairedIdentity(source.AccountId, source.From, key, context.cfg);
       const entry = await sessionEntry(key);
       if (!entry?.sessionId) throw new Error('Missing native WeChat session');
       const workspace = nativeSessionWorkspace(context.cfg, stateDirectory, key, true);
@@ -200,6 +236,7 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
         });
         if (!hasWorkspace(updated, workspace)) throw new Error('Native WeChat workspace was not saved');
       }
+      if (event.sendPolicy === 'allow') inbox.remember(owner, entry.sessionId, source);
       // Let OpenClaw hand the original turn to Mask for intent and capability selection.
     } catch (error) {
       logException(report, 'stock-native-admission', error);
@@ -305,5 +342,5 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     }
   }
 
-  return { reply, memoryOwner, deliverOpcResult, normalizeReplyMedia, sending, sent: reminders.sent };
+  return { reply, memoryOwner, officeTools, deliverOpcResult, normalizeReplyMedia, sending, sent: reminders.sent };
 }

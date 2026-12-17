@@ -7,6 +7,7 @@
 | Mac mini 首次安装、版本更新与回退 | [运行机交接](docs/mac-mini.md) |
 | 角色、行为规则和能力边界 | [agent](agent) |
 | 专属办公、专业需求和调度 Skill | [agent/skills](agent/skills) |
+| 微信办公文件制作、附件读取与交付 | [办公技能](agent/skills/xmy-office/SKILL.md) · [本地验证和运行依赖](#微信办公文件) |
 | 无需登录 OPC 的个人经营导师和渠道销冠 | [使用与验收](docs/local-coaching.md) |
 | 微信试点、桌面 Knowledge 与 MCP 配置模板 | [configs](configs) |
 | 现有 OPC 文档读取插件、原生业务适配与采集插件 | [plugins](plugins) |
@@ -22,10 +23,20 @@
 使用 Node.js 24 或更新版本。测试使用临时队列和受控的接口返回。
 
 ```powershell
+npm ci --ignore-scripts
 npm test
 ```
 
 `xmy-mask-opc-docs` 是共享 Gateway 使用的 OPC 文档读取插件，只读取已指定的文档 URL。`xmy-mask-native` 在同一套 Gateway 上提供微信身份识别、个人数据隔离、业务适配和本地队列。公司服务的地址、凭证和生产授权由目标环境配置，见 [公司后台接口草案](docs/company-api.md)。
+
+## 微信办公文件
+
+0.2.15 在腾讯官方微信私聊路径提供两个办公工具。可直接说「把这份报名表做成周会 PPT，按渠道对比人数，再给我一份 Word 纪要」。模型用 `xmy_mask_office_read` 读取本次会话收到的附件，用 `xmy_mask_office` 生成文件，提交到原微信。普通办公不需要登录 OPC、安装桌面 Office 或启用主机命令。
+
+- 独立版本目录保留根目录的 `package.json`、`package-lock.json` 和完整的 `plugins/xmy-mask-native`。运行机在该版本根目录执行 `npm ci --omit=dev --ignore-scripts`，使用 Node.js 24。不要在 OpenClaw 或腾讯插件的依赖目录里执行。插件加载路径指向这个版本的 `plugins/xmy-mask-native`，确保快照也能定位文档库和字体。更新共享角色和技能时按[目录映射](docs/mac-mini.md)处理。运行时不需要测试文件或接口文档。
+- 生成 PPTX、DOCX、XLSX、PDF、CSV、Markdown 和 TXT。文件另存到本人当前工作区。读取 DOCX 正文与表格、PPTX 逐页文字和图表缓存、XLSX 工作表原始值和已有公式缓存。日期和百分比可能显示为原始数值。未计算的公式标记为待计算。图片中的文字、批注、旧版二进制格式、加密文档及原稿排版复刻没有覆盖。PDF、图片和纯文本读取继续用原生能力。
+- 只引用经微信身份核验、位于该账号腾讯暂存区的文件，沿用默认引用缓存和 25 MiB 入站限制。最近附件索引只存于进程内，最多 2,048 条，每条有效 1 小时，切换会话或重载后原引用不可用。解析只读文档部件，最多解压 32 MiB XML，正文分段读取。无可用引用时可重新发送原件。
+- 本地验收分别用两个微信发各自的表格，检查输出数字、工作区和收件人。重新打开并编辑文件。确认切换身份无法读取或发送对方的附件。工具返回 `submitted` 只代表已提交，真机收件另验。发送未确认时不自动重发。
 
 ## 本机开发
 

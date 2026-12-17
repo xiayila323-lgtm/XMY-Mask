@@ -30,6 +30,9 @@ test('the native Mask plugin can load from an isolated package snapshot', async 
   const { default: plugin } = await import(pathToFileURL(join(snapshot, 'index.mjs')).href);
   assert.equal(plugin.id, 'xmy-mask-native');
   assert.equal(typeof plugin.register, 'function');
+  const { runOffice } = await import(pathToFileURL(join(snapshot, 'office', 'tool.mjs')).href);
+  const rendered = await runOffice({ input: { format: 'docx', title: '样稿', sections: [{ heading: '结果', text: '通过' }] } }, packageRoot);
+  assert.equal(Buffer.from(rendered.data).subarray(0, 2).toString(), 'PK');
 });
 
 function setup(t, { managedAccountIds, routeFor } = {}) {
@@ -271,6 +274,8 @@ test('a paired WeChat session can discover and dispatch OPC employees without a 
   assert.equal(entry.spawnedCwd, workspace);
   assert.equal(entry.sessionRoot, workspace);
   const tools = factory.create(context);
+  assert.ok(tools.some(tool => tool.name === 'xmy_mask_office'));
+  assert.ok(tools.some(tool => tool.name === 'xmy_mask_office_read'));
   const catalog = tools.find(tool => tool.name === 'xmy_mask_capabilities');
   assert.ok(catalog);
   const dispatch = tools.find(tool => tool.name === 'xmy_mask_dispatch');

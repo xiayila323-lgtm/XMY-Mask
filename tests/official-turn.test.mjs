@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -382,6 +383,82 @@ test('a queued attachment list permits each Tencent media unit with its own capt
   assert.equal(await f.hooks.sending(event('', [paths[1]]), final), undefined);
   assert.equal(await f.hooks.sending(event('', [paths[1]]), final), undefined);
   assert.deepEqual(await f.hooks.sending(event('', [paths[1]]), final), { cancel: true });
+});
+
+function office(f, id, send) {
+  const sender = 'peer-' + id;
+  const context = {
+    agentId: 'mask', messageChannel: channel, agentAccountId: id, requesterSenderId: sender,
+    sessionKey: key(id, sender), sessionId: 'session-' + id,
+    deliveryContext: { channel, accountId: id, to: sender }, delivery: { send },
+  };
+  const owner = f.hooks.memoryOwner(context);
+  const [writer, reader] = f.hooks.officeTools(owner, context, () => {
+    assert.equal(f.hooks.memoryOwner(context)?.sessionKey, owner.sessionKey);
+  });
+  const call = tool => async args => JSON.parse((await tool.execute('office', args)).content[0].text);
+  return { write: call(writer), read: call(reader), context };
+}
+
+test('unbound native WeChat users get their own office files, without shared access or a second send', async () => {
+  const f = fixture();
+  await Promise.all([f.incoming('one'), f.incoming('two')]);
+  const sent = [];
+  const a = office(f, 'one', async ({ mediaUrl }) => { sent.push(mediaUrl); });
+  const b = office(f, 'two', async () => { throw new Error('no receipt'); });
+  const args = { format: 'docx', title: '客户计划', sections: [{ heading: '进展', text: '本周六出发' }] };
+  const receipt = await a.write(args);
+  assert.equal(receipt.delivery, 'submitted');
+  assert.equal(sent.length, 1);
+  const entryA = f.saved.get(a.context.sessionKey);
+  assert.equal(sent[0], join(entryA.sessionRoot, receipt.filename));
+  const preflight = async ({ context }) => {
+    const { sessionKey, agentAccountId: accountId, requesterSenderId: to } = context;
+    return f.hooks.sending({ to, content: '', metadata: { channel, accountId, mediaUrls: sent } },
+      { channelId: channel, sessionKey, accountId, conversationId: to });
+  };
+  assert.equal(await preflight(a), undefined);
+  assert.deepEqual(await preflight(b), { cancel: true });
+  assert.equal((await b.write({ ...args, format: 'txt' })).delivery, 'unconfirmed');
+  a.context.deliveryContext.to = 'peer-two';
+  assert.equal((await a.write(args)).delivery, 'not_submitted');
+  a.context.deliveryContext.to = 'peer-one';
+  entryA.permissionMode = 'read-only';
+  assert.equal((await a.write(args)).delivery, 'not_submitted');
+  assert.equal(sent.length, 1);
+});
+
+test('office reads only verified inbound attachments for this account and session, including later turns', async () => {
+  const f = fixture();
+  await Promise.all([f.incoming('one'), f.incoming('two')]);
+  let data;
+  const a = office(f, 'one', async ({ mediaUrl }) => { data = readFileSync(mediaUrl); });
+  const b = office(f, 'two', async () => {});
+  const digest = createHash('sha256').update('one').digest('hex').slice(0, 16);
+  const staging = join(f.state, 'media', 'inbound', 'openclaw-weixin-quotes', 'one-' + digest);
+  mkdirSync(staging, { recursive: true });
+  const path = join(staging, '周报---d54626e4-59e8-43e1-bc18-8e24a78f17f7.docx');
+  await a.write({ format: 'docx', title: '回顾', sections: [{ heading: '第一周', text: '甲'.repeat(12400) + '末行' }] });
+  writeFileSync(path, data);
+  await f.incoming('one', { media: [{ path }] });
+  await f.incoming('one', { Body: '帮我复盘周报' });
+  const { files } = await a.read({});
+  assert.equal(files.length, 1);
+  const [{ id, name }] = files;
+  assert.equal(name, '周报.docx');
+  const page = await a.read({ id });
+  assert.match(page.text, /第一周/u);
+  assert.equal(page.nextOffset, 12000);
+  const tail = await a.read({ id, offset: page.nextOffset });
+  assert.match(tail.text, /末行/u);
+  assert.equal(tail.nextOffset, null);
+  assert.deepEqual(await b.read({}), { files: [] });
+  assert.equal((await b.read({ id })).status, 'unavailable');
+  assert.equal((await b.read({ path })).status, 'unavailable');
+  await f.incoming('two', { media: [{ path }] });
+  assert.deepEqual(await b.read({}), { files: [] });
+  f.saved.get(a.context.sessionKey).sessionId = 'next-session';
+  assert.equal((await a.read({ id })).status, 'unavailable');
 });
 
 test('owned native reply paths reach Tencent without a file URI', async () => {

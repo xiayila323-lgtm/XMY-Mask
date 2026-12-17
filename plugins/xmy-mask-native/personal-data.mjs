@@ -124,7 +124,7 @@ function readLimited(root, input, limit) {
   }
 }
 
-function nativeStagingRoot(state, accountId) {
+export function nativeStagingRoot(state, accountId) {
   // Tencent 2.4.10 stages direct uploads in resolveQuoteMediaSubdir(accountId).
   const cleaned = accountId.trim().toLowerCase().replace(/[^a-z0-9._-]+/gu, '_').replace(/\.\.+/gu, '_');
   const prefix = cleaned && cleaned !== '.' && cleaned !== '..' ? cleaned.slice(0, 48) : 'default';
@@ -146,19 +146,22 @@ function ownedFile(state, principalId, file) {
   return path;
 }
 
-export function saveInboundAttachment(stateDirectory, identity, attachment) {
-  if (!validIdentity(identity) || typeof attachment?.path !== 'string' || !isAbsolute(attachment.path)) {
+export function readInboundAttachment(stateDirectory, identity, attachment) {
+  if (!validMemoryOwner(identity) || typeof attachment?.path !== 'string' || !isAbsolute(attachment.path)) {
     throw new Error('附件来源与当前微信身份不匹配');
   }
   const state = stateRoot(stateDirectory);
-  let data;
   try {
     const staging = ordinaryPath(state, nativeStagingRoot(state, identity.accountId), true);
-    data = readLimited(staging, attachment.path, attachmentLimit);
+    return readLimited(staging, attachment.path, attachmentLimit);
   } catch (error) {
     throw new Error('附件来源不在当前微信账号的暂存区，或文件不可安全读取', { cause: error });
   }
+}
 
+export function saveInboundAttachment(stateDirectory, identity, attachment) {
+  if (!validIdentity(identity)) throw new Error('附件来源与当前微信身份不匹配');
+  const data = readInboundAttachment(stateDirectory, identity, attachment);
   const principalId = identity.principalId;
   const name = safeName(typeof attachment.name === 'string' ? attachment.name : basename(attachment.path));
   const contentType = typeof attachment.contentType === 'string' && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/iu.test(attachment.contentType)
@@ -168,7 +171,7 @@ export function saveInboundAttachment(stateDirectory, identity, attachment) {
   let fileDirectory;
   let copiedPath;
   try {
-    return withDatabase(state, db => transaction(db, () => {
+    return withDatabase(stateDirectory, (db, state) => transaction(db, () => {
       if (sourceId) {
         const existing = db.prepare('SELECT id, name, bytes, content_type AS contentType FROM personal_files WHERE principal_id = ? AND source_id = ?')
           .get(principalId, sourceId);

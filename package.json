@@ -1,6 +1,6 @@
 {
   "name": "xmy-mask",
-  "version": "0.2.14",
+  "version": "0.2.15",
   "private": true,
   "type": "module",
   "engines": {
@@ -11,5 +11,24 @@
     "wechat:page": "node services/wechat-page/server.mjs",
     "check:publish": "node scripts/check-publish.mjs",
     "sync:mask": "node scripts/sync-mask.mjs"
+  },
+  "dependencies": {
+    "@expo-google-fonts/noto-sans-sc": "0.4.4",
+    "docx": "9.17.0",
+    "exceljs": "4.4.0",
+    "jszip": "3.10.2",
+    "pdfkit": "0.17.2",
+    "pptxgenjs": "4.0.1",
+    "saxes": "6.0.0"
+  },
+  "overrides": {
+    "pptxgenjs": {
+      "image-size": "2.4.0"
+    },
+    "exceljs": {
+      "uuid": "11.1.1",
+      "unzipper": "0.12.5",
+      "glob": "15.0.5"
+    }
   }
 }
