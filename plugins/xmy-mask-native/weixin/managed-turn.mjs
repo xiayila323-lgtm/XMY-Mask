@@ -59,6 +59,10 @@ export function wechatToolBoundary(event, ctx, settings) {
       params.sessionKey && params.sessionKey !== 'current' && params.sessionKey !== ctx.sessionKey) {
     return { block: true, blockReason: '只能操作当前微信会话。' };
   }
+  // An unscoped native search can include other principals on the same agent.
+  if (toolName === 'sessions_search' && !params.sessionKey) {
+    return { params: { ...params, sessionKey: 'current' } };
+  }
 }
 
 // OpenClaw can bootstrap both the desktop agent and its execution directory.

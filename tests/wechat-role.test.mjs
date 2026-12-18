@@ -112,6 +112,10 @@ test('WeChat management boundaries leave native business tools, local learning a
     }
     assert.equal(call('sessions_history', { sessionKey: key('two') }).block, true);
     assert.equal(call('sessions_history', { sessionKey: ctx.sessionKey }), undefined);
+    assert.equal(call('sessions_search', { sessionKey: key('two'), query: '云南' }).block, true);
+    assert.equal(call('sessions_search', { sessionKey: 'current', query: '云南' }), undefined);
+    assert.deepEqual(call('sessions_search', { query: '云南', limit: 2 }),
+      { params: { sessionKey: 'current', query: '云南', limit: 2 } });
     assert.equal(call('session_status', { sessionKey: 'current' }), undefined);
     assert.equal(wechatToolBoundary({ toolName: 'gateway' }, { ...ctx, requester: { channel: 'webchat' } }, settings), undefined);
     assert.equal(wechatToolBoundary({ toolName: 'gateway' }, { ...ctx, agentId: 'main' }, settings), undefined);

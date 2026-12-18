@@ -241,13 +241,20 @@ if (process.env.XMY_QR_ROUTING_SDK && process.env.XMY_QR_TENCENT_DIST) {
     const { finalizeInboundContext } = await sdk('reply-dispatch-runtime.js');
     const { weixinMessageToMsgContext } = await stock('inbound.js');
     const { applyWeixinMessageSendingHook, emitWeixinMessageSent } = await stock('outbound-hooks.js');
-    const typedHooks = [['llm_output', f.hooks.modelOutput], ['message_sending', f.hooks.sending], ['message_sent', f.hooks.sent]]
+    const typedHooks = [['session_start', f.hooks.resumeWorkspace], ['llm_output', f.hooks.modelOutput],
+      ['message_sending', f.hooks.sending], ['message_sent', f.hooks.sent]]
       .map(([hookName, handler]) => ({ pluginId: 'xmy-mask-native', hookName, handler }));
     initializeGlobalHookRunner({ hooks: [], plugins: [], typedHooks });
     t.after(() => resetGlobalHookRunner());
     const incoming = weixinMessageToMsgContext({ from_user_id: 'peer-one', message_id: 'provider-1',
       create_time_ms: 1797100000123, item_list: [{ type: 1, text_item: { text: '你好' } }] }, 'one');
     await f.incoming('one', finalizeInboundContext(incoming));
+    const sessionKey = key('one', 'peer-one');
+    const { sessionId, sessionRoot } = f.saved.get(sessionKey);
+    f.saved.set(sessionKey, { sessionId });
+    await getGlobalHookRunner().runSessionStart({ sessionKey, sessionId, resumedFrom: sessionId },
+      { agentId: 'mask', sessionKey, sessionId });
+    assert.equal(f.saved.get(sessionKey).sessionRoot, sessionRoot);
     const send = { accountId: 'one', to: 'peer-one', runId: '7bb2583f-b2b1-4621-a63a-ed62a984d280' };
     const answer = '*你好呀*';
     await getGlobalHookRunner().runLlmOutput({ runId: 'model-run', sessionId: 'session-one',
@@ -562,6 +569,49 @@ function reconnectFixture(t) {
   }
   return { f, wb, connect, access, sender };
 }
+
+if (process.env.XMY_QR_ROUTING_SDK) test('only WeChat idles after 15 minutes of actual inactivity', async () => {
+  const { resolveChannelResetConfig, resolveSessionResetPolicy, evaluateSessionFreshness } =
+    await import(pathToFileURL(join(dirname(process.env.XMY_QR_ROUTING_SDK), 'session-store-runtime.js')));
+  const { session: sessionCfg } = JSON.parse(readFileSync(new URL('../configs/mask-wechat-session.json', import.meta.url)));
+  const resetOverride = resolveChannelResetConfig({ sessionCfg, channel });
+  const policy = resolveSessionResetPolicy({ sessionCfg, resetType: 'direct', resetOverride });
+  assert.equal(resolveChannelResetConfig({ sessionCfg, channel: 'webchat' }), undefined);
+  const status = (now, lastInteractionAt = 1000000) => evaluateSessionFreshness({
+    sessionStartedAt: 900000, updatedAt: now, lastInteractionAt, now, policy,
+  });
+  assert.equal(status(1900000).fresh, true);
+  assert.equal(status(1900001).staleReason, 'idle');
+  assert.equal(status(1900001, 1800000).fresh, true);
+});
+
+test('native WeChat rollover restores only the original owner workspace and keeps personal memory', async t => {
+  const { f, connect, access, sender } = reconnectFixture(t);
+  const account = 'one', sessionKey = key(account, sender);
+  const primary = await connect(account, '139' + '0'.repeat(8));
+  const get = { action: 'get', key: 'nickname' };
+  assert.equal((await primary.call({ ...get, action: 'save', text: '志远' })).status, 'saved');
+  writeFileSync(join(primary.root, 'plan.txt'), '云南亲子团');
+  const { sessionId } = f.saved.get(sessionKey);
+  const ctx = { agentId: 'mask', sessionKey, sessionId };
+  const event = { sessionKey, sessionId, resumedFrom: sessionId };
+  const edits = f.edits();
+  f.saved.set(sessionKey, { sessionId, permissionMode: 'read-only' });
+  await f.hooks.resumeWorkspace({ ...event, resumedFrom: undefined }, ctx);
+  await f.hooks.resumeWorkspace({ ...event, sessionId: 'old', resumedFrom: 'old' }, ctx);
+  await f.hooks.resumeWorkspace(event, { ...ctx, agentId: 'main' });
+  assert.equal(f.edits(), edits);
+  await f.hooks.resumeWorkspace(event, ctx);
+  await f.hooks.resumeWorkspace(event, ctx);
+  assert.equal(f.edits(), edits + 1);
+  assert.equal(f.saved.get(sessionKey).permissionMode, 'read-only');
+  const after = access(account, sender);
+  assert.equal(after.root, primary.root);
+  assert.equal((await after.call(get)).memory.text, '志远');
+  assert.equal(readFileSync(join(after.root, 'plan.txt'), 'utf8'), '云南亲子团');
+  await f.incoming('two');
+  assert.equal((await access('two', 'peer-two').call(get)).status, 'not_found');
+});
 
 test('verified workbench reconnect retains legacy memory and files but sends only through the new bot', async t => {
   const { f, wb, connect, access, sender } = reconnectFixture(t);

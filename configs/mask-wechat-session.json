@@ -1,0 +1,7 @@
+{
+  "session": {
+    "resetByChannel": {
+      "openclaw-weixin": { "mode": "idle", "idleMinutes": 15 }
+    }
+  }
+}

@@ -245,9 +245,9 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     }
   }
 
-  async function attachWorkspace(owner, config) {
+  async function attachWorkspace(owner, config, entry) {
     const { sessionKey, storageKey } = owner;
-    const entry = await sessionEntry(sessionKey);
+    entry ??= await sessionEntry(sessionKey);
     if (!entry?.sessionId) throw new Error('Missing native WeChat session');
     const workspace = nativeSessionWorkspace(config, stateDirectory, storageKey, true);
     if (!hasWorkspace(entry, workspace)) {
@@ -255,7 +255,8 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
         agentId: 'mask', sessionKey, preserveActivity: true, requireWriteSuccess: true,
         prepare(live) {
           const fresh = pairedIdentity(owner.accountId, owner.fromUserId, sessionKey, config);
-          if (live.sessionId !== entry.sessionId || fresh.storageKey !== storageKey || fresh.savedAt !== owner.savedAt) {
+          if (live.sessionId !== entry.sessionId || live.lifecycleRevision !== entry.lifecycleRevision ||
+              fresh.storageKey !== storageKey || fresh.savedAt !== owner.savedAt) {
             throw new Error('Native session changed');
           }
           return {
@@ -274,6 +275,19 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     const config = current();
     const owner = pairedIdentity(accountId, sender, undefined, config);
     if (owner.savedAt === savedAt && owner.storageKey !== owner.sessionKey) await attachWorkspace(owner, config);
+  }
+
+  // OpenClaw can clear both directory fields after reply_dispatch on idle
+  // rollover. Restore only the same native session, never an unrelated path.
+  async function resumeWorkspace(event, ctx) {
+    if (!event.resumedFrom || event.resumedFrom !== event.sessionId || ctx.agentId !== 'mask') return;
+    const key = ctx.sessionKey;
+    const account = /^agent:mask:openclaw-weixin:([^:]+):direct:.+$/u.exec(key)?.[1];
+    if (!account || event.sessionKey !== key) return;
+    const entry = await sessionEntry(key);
+    if (entry?.sessionId !== event.sessionId || entry.sessionRoot || entry.spawnedCwd) return;
+    const cfg = current(ctx);
+    await attachWorkspace(pairedIdentity(account, undefined, key, cfg), cfg, entry);
   }
 
   async function reply(event, context) {
@@ -432,5 +446,5 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     catch { logException(report, 'workbench-message', 'Could not record WeChat reply'); }
   }
 
-  return { reply, restoreWorkspace, memoryOwner, officeTools, rememberResult, deliverOpcMedia, modelOutput, normalizeReplyMedia, sending, sent };
+  return { reply, restoreWorkspace, resumeWorkspace, memoryOwner, officeTools, rememberResult, deliverOpcMedia, modelOutput, normalizeReplyMedia, sending, sent };
 }

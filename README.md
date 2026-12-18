@@ -57,5 +57,6 @@ npm test
 - 验收桌面长期偏好时，用 OpenClaw 桌面所有者的私聊确认 `knowledge_status` 返回 `scope: private`，然后用另一个所有者私聊查回。命令行调用可能落在会话分区，存入该分区的记录只随原会话可见。
 - [MCP](configs/mcp.example.json) 是禁用的 HTTPS 示例。登记受支持的服务和准许的工具后，再按实际身份授权并联调。凭证由目标环境的密钥机制提供。
 - [微信隔离试点](configs/openclaw.mask.json) 由 `scripts/Mask-WeChat.ps1` 用于建立独立测试状态。安装 [实机脚本所需依赖](docs/native-mask.md) 后，可在目标测试机用专用账号完成配置。
+- [微信空闲会话](configs/mask-wechat-session.json) 按字段合并到 OpenClaw 运行配置，保留原有 `dmScope`。微信空闲超过 15 分钟后，下一条消息触发原生切换。运行中的任务由 OpenClaw 延后切换。2026.12.12 默认保留上段末尾最多 6 条用户和助手消息以及可能关联的工具结果。连续聊天不另设轮数限制。只有明确提到旧事时才按需检索本人记录。沿用原生记录保留策略和原个人工作区。
 
 提交与推送要求见 [维护说明](AGENTS.md)。
