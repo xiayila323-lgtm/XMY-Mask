@@ -66,6 +66,19 @@ test('role is scoped to managed Mask direct WeChat sessions, independent of OPC 
   assert.ok(context.bootstrapFiles.every(file => !file.content.includes('private')));
 });
 
+test('the WeChat role selects native skills without narrowing the OpenClaw catalog to Mask extras', async t => {
+  const { root, load } = fixture(t);
+  const template = JSON.parse(readFileSync(new URL('../configs/mask-macos.example.json', import.meta.url), 'utf8'));
+  assert.equal(template.agents.defaults.skills, undefined);
+  assert.equal(template.agents.entries.mask.skills, undefined);
+  assert.equal(template.skills.allowBundled, undefined);
+  assert.ok(template.skills.load.extraDirs.some(dir => dir.endsWith('/public/skills')));
+  writeFileSync(join(root, 'AGENTS.md'), readFileSync(new URL('../configs/mask-wechat-role.md', import.meta.url)));
+  const [role] = await load('one');
+  assert.match(role.content, /主动选择.*OpenClaw.*无需主理人点名/u);
+  assert.match(role.content, /xmy_mask_office_read.*question/u);
+});
+
 test('invalid role files cannot inject linked data or restore a stale role', async t => {
   const { state, root, cfg, key } = fixture(t);
   const context = { sessionKey: key('one'), bootstrapFiles: [{ name: 'AGENTS.md', content: 'stale' }] };

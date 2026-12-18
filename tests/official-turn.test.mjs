@@ -9,13 +9,13 @@ import JSZip from 'jszip';
 import { runOffice } from '../plugins/xmy-mask-native/office/tool.mjs';
 import { createOfficialWechatTurn } from '../plugins/xmy-mask-native/weixin/official-turn.mjs';
 import { openWorkbench } from '../plugins/xmy-mask-native/weixin/workbench.mjs';
-import { createPersonalTools } from '../plugins/xmy-mask-native/personal-data.mjs';
+import { createPersonalTools, nativeStagingRoot } from '../plugins/xmy-mask-native/personal-data.mjs';
 
 const channel = 'openclaw-weixin';
 const key = (account, sender) => ['agent', 'mask', channel, account, 'direct', sender].join(':');
 
 function fixture(renderWechatText, {
-  opc, report, workbench, resolve = () => undefined, state = mkdtempSync(join(tmpdir(), 'mask-native-chat-')),
+  opc, report, workbench, vision, resolve = () => undefined, state = mkdtempSync(join(tmpdir(), 'mask-native-chat-')),
 } = {}) {
   const publicWorkspace = join(state, 'public');
   mkdirSync(publicWorkspace);
@@ -48,7 +48,7 @@ function fixture(renderWechatText, {
   };
   const hooks=createOfficialWechatTurn({stateDirectory:state,current:()=>cfg,session,
     route:({accountId,peer})=>({agentId:'mask',sessionKey:key(accountId,peer.id)}),
-    resolve, report, renderWechatText, opc, workbench});
+    resolve, report, renderWechatText, opc, workbench, vision});
   const incoming=(id,overrides={})=>{
     const sender='peer-'+id;
     const ctx={AccountId:id,From:sender,To:sender,OriginatingTo:sender,OriginatingChannel:channel,
@@ -697,6 +697,89 @@ test('office lists its own drafts alongside verified WeChat uploads and paginate
   f.saved.get(a.context.sessionKey).sessionId = 'next-session';
   assert.equal((await a.read({ id })).status, 'unavailable');
   assert.equal((await a.read({ id: draft.id })).status, 'unavailable');
+});
+
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+const detectMime = async ({ buffer }) => buffer.subarray(0, png.length).equals(png) ? 'image/png' : undefined;
+
+test('direct, quoted and named WeChat images can be inspected on demand without OPC or resending', async t => {
+  const calls = [];
+  const f = fixture(undefined, { vision: { detectMime, async describeImageFile(params) {
+    calls.push(params);
+    return { text: '模拟识别结果' };
+  } } });
+  t.after(() => rmSync(f.state, { recursive: true, force: true }));
+  const staging = nativeStagingRoot(f.state, 'one');
+  mkdirSync(staging, { recursive: true });
+  const paths = ['direct', 'quoted', 'document.png', 'fake.jpg'].map(name => join(staging, name));
+  const original = Buffer.concat([png, Buffer.alloc(16_384)]);
+  for (const path of paths) writeFileSync(path, path.endsWith('.jpg') ? 'not an image' : original);
+  await f.incoming('one', { Body: '[图片]', MediaPath: paths[0], MediaType: 'image/*', media: [] });
+  await f.incoming('one', { MediaPaths: [paths[1]], MediaTypes: ['image/*'] });
+  await f.incoming('one', { media: paths.slice(2).map(path => ({ path })) });
+  await f.incoming('one', { Body: '上图写了什么？' });
+  await f.incoming('two', { media: [{ path: paths[2] }] });
+  const a = office(f, 'one');
+  const b = office(f, 'two');
+  const { files } = await a.read({});
+  assert.equal(files.length, 4);
+  assert.ok(files.every(x => x.kind === 'image'));
+  const id = files.find(x => x.name === 'direct').id;
+  assert.deepEqual(await b.read({}), { files: [] });
+  assert.equal((await b.read({ id })).status, 'unavailable');
+  assert.equal((await a.read({ id, path: paths[0] })).status, 'unavailable');
+  assert.equal((await a.read({ id: files.find(x => x.name === 'fake.jpg').id })).status, 'unavailable');
+  assert.equal(calls.length, 0);
+  for (const file of files.filter(x => !x.name.endsWith('.jpg'))) {
+    assert.equal((await a.read({ id: file.id, question: '读图中文字' })).text, '模拟识别结果');
+    const call = calls.at(-1);
+    assert.equal(call.agentId, 'mask');
+    assert.equal(call.cfg, f.cfg);
+    assert.equal(call.filePath, join(staging, file.name));
+    assert.deepEqual(readFileSync(call.filePath), original);
+    assert.equal(call.mime, 'image/png');
+    assert.equal(call.workspaceDir, f.saved.get(a.context.sessionKey).sessionRoot);
+    assert.deepEqual(call.scopeContext, { channel, sessionKey: a.context.sessionKey, chatType: 'direct' });
+    assert.match(call.prompt, /读图中文字/u);
+    assert.doesNotMatch(call.prompt, /peer-one|session-one/u);
+  }
+  assert.equal(calls.length, 3);
+  assert.equal(f.replies.size, 0);
+});
+
+test('workspace pictures never return invented details on missing vision, provider failure or session change', async t => {
+  let calls = 0;
+  const f = fixture(undefined, { vision: { detectMime, async describeImageFile() {
+    calls++;
+    if (calls === 1) return { decision: { outcome: 'skipped' } };
+    if (calls === 2) return { decision: { outcome: 'scope-deny' } };
+    if (calls === 3) throw new Error('secret-provider-url');
+    if (calls === 4) return { text: ' ' };
+    f.saved.get(a.context.sessionKey).sessionId = 'changed';
+    return { text: 'must not escape' };
+  } } });
+  t.after(() => rmSync(f.state, { recursive: true, force: true }));
+  await f.incoming('one');
+  const a = office(f, 'one');
+  const root = f.saved.get(a.context.sessionKey).sessionRoot;
+  const path = join(root, 'poster.png');
+  writeFileSync(path, png);
+  const { id } = (await a.read({})).files[0];
+  const fallback = await a.read({ id });
+  assert.equal(fallback.status, 'vision_unavailable');
+  assert.equal(fallback.nativeFile, 'poster.png');
+  const denied = await a.read({ id });
+  assert.equal(denied.status, 'vision_unavailable');
+  assert.equal(denied.nativeFile, undefined);
+  const error = await a.read({ id });
+  assert.equal(error.status, 'vision_failed');
+  assert.doesNotMatch(JSON.stringify(error), /secret-provider-url|workspaces/u);
+  assert.equal((await a.read({ id })).status, 'vision_failed');
+  const stale = await a.read({ id });
+  assert.equal(stale.status, 'unavailable');
+  assert.equal(stale.text, undefined);
+  assert.deepEqual(readFileSync(path), png);
+  assert.equal(calls, 5);
 });
 
 test('OPC read references stay private and never send, even during a simultaneous review or a session change', async t => {

@@ -44,7 +44,8 @@ Mask 结合当前对话判断主理人的需求。缺少会影响结果的条件
 - `GET /api/v1/studio/apps` 的数字人标记为 `is_virtual_human: true`。目录缓存 60 秒，区分同名条目。能力 ID 为 `opc/<应用ID>`，调用时核对目录并把实际应用 ID 与该项 `query` 提交至 `POST /api/v1/studio/chat/stream`。追踪请求号不具备防重复执行的语义。
 - SSE 收到 `done` 后按消息合并最终摘要、明确的工作流最终输出或普通智能体正文。工具将可见资料和追问通过 `sourceText` 交给 Mask。模型核对每项产品及其价格、团期和适用条件，按实际结果组织最终回复。`needs_input` 结合上文补问关键缺项。只有使用指南、调用失败和明确无匹配需分开处理。
 - `xmy_mask_dispatch` 通过 `candidates` 提供附件的类型、标题和同组正文摘录。登记成功时每项带 `readId`。有可发送的候选时才返回 `batch` 以及对应的 `index`。产品归属冲突或需要补充信息的附件标记为 `viewOnly`，只供核对，不进入发送批次。
-- 所有数字人共用 `xmy_mask_office_read`。传入 `{"id":"<readId>"}` 可查看原件。空参列出本人近期的正文、候选和工作区文件，用 `cursor` 接续 `nextCursor`，用 `offset` 接续正文的 `nextOffset`。PDF、图片等返回 `nativeFile` 供原生工具继续处理。查看不发消息、不重新派单。签名链接不提供给模型或工作台。
+- 所有数字人共用 `xmy_mask_office_read`。传入 `{"id":"<readId>"}` 可查看原件。空参列出本人近期的正文、候选和工作区文件，用 `cursor` 接续 `nextCursor`，用 `offset` 接续正文的 `nextOffset`。PDF 等返回 `nativeFile` 供原生工具继续处理。查看不发消息、不重新派单。签名链接不提供给模型或工作台。
+- 识图示例为 `{"id":"<readId>","question":"海报上的团期和儿童价格分别是多少？"}`。读取工具将已验证的本人原件交给 OpenClaw 的媒体理解服务，成功返回 `kind: image` 和 `text`。`vision_unavailable` 表示当前没有可用识图结果，`vision_failed` 表示识别失败。若另有 `nativeFile`，可用现有 `view_image` 核对。识图不改变原件或发送权限，不能由识别失败推断没有产品。
 - 确认匹配后，Mask 在同一轮调用 `xmy_mask_send_media`，传入 `{"batch":"<本轮批次>","indices":[2,3]}`。每批一次提交，同批编号去重。复用已查阅原件，按需下载其余选中的附件，提交到当前微信。只要文字、仅返回指南或无法确认匹配时不发海报。`mediaAvailable` 是选中数，`mediaSubmitted` 是提交数，异常见 `mediaNotice`。未确认收件不重发。切换时同步更新插件和共享技能，保留主理人个人文件。
 - 同一数字人按序执行。调用开始后，等待响应头或连续没有业务进度的期限均为 5 分钟，单次总期限为 8 分钟。目录查询和排队时间另计。业务进度可刷新空闲期限，心跳不续期。超时返回 `action=timeout`，`timeoutPhase` 区分连接（`connect`）、待下一条进度（`idle`）和总时长（`total`）。上游、网络或调用方可能提前结束。
 - 测试后台按公司与应用共享追问状态。同一插件内对同一应用的请求依序执行，首次调用及微信会话切换时使用 `X-OPC-Fresh-Context: true`。不同应用可并行。切回原会话后，上游可能无法继续之前的追问。该措施无法覆盖其他客户端直接调用同一测试账号的情况。仅使用无敏感信息的测试需求。正式绑定、个人额度、后台按主理人隔离上下文仍需单独接入。

@@ -58,10 +58,10 @@ function hasWorkspace(entry, workspace) {
     workspaceModes.has(entry.permissionMode);
 }
 
-export function createOfficialWechatTurn({ stateDirectory, current, resolve, session, route, report, opc, workbench, pluginDir, renderWechatText = text => text }) {
+export function createOfficialWechatTurn({ stateDirectory, current, resolve, session, route, report, opc, workbench, pluginDir, vision, renderWechatText = text => text }) {
   const reminders = createOfficialWechatOutput({ stateDirectory, current, resolve, activeTurn: () => undefined, report });
   const approvedReplies = new Map();
-  const inbox = createOfficeInbox(stateDirectory, pluginDir);
+  const inbox = createOfficeInbox(stateDirectory, pluginDir, vision);
 
   const routeFor = (config, accountId, fromUserId) =>
     route({ cfg: config, channel, accountId, peer: { kind: 'direct', id: fromUserId } });
@@ -97,13 +97,14 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     return async (writing = false) => {
       const entry = await sessionEntry(owner.sessionKey);
       assertCurrent();
-      const root = nativeSessionWorkspace(current(context), stateDirectory, owner.storageKey);
+      const cfg = current(context);
+      const root = nativeSessionWorkspace(cfg, stateDirectory, owner.storageKey);
       sessionId ??= entry?.sessionId;
       if (!sessionId || entry?.sessionId !== sessionId || !hasWorkspace(entry, root) ||
           (writing && entry.permissionMode === 'read-only')) {
         throw new Error('Current workspace unavailable');
       }
-      return { root, sessionId };
+      return { root, sessionId, cfg };
     };
   }
 

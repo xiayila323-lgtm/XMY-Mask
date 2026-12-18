@@ -257,12 +257,18 @@ test('Mask reviews OPC results before submitting selected originals to the verif
   });
   const delivery = [];
   const hooks = new Map();
+  const inspections = [];
   let rejectedPoster;
   let factory;
   maskPlugin.register({
     config: cfg, pluginConfig,
     runtime: {
       state: { resolveStateDir: () => stateDirectory },
+      media: { detectMime: async ({ buffer }) => sources.includes(buffer.toString()) ? 'image/png' : undefined },
+      mediaUnderstanding: { async describeImageFile({ filePath, prompt, mime }) {
+        inspections.push({ original: readFileSync(filePath, 'utf8'), prompt, mime });
+        return { text: '海报上的团期为周六' };
+      } },
       agent: { session: {
         async getSessionEntryAsync({ sessionKey }) {
           if (sessionKey === key(b)) return entry;
@@ -345,6 +351,7 @@ test('Mask reviews OPC results before submitting selected originals to the verif
     assert.match(data.appendSystemContext, /先问.*等.*补充/u);
     assert.match(data.appendSystemContext, /周边.*自己/u);
     assert.match(data.appendSystemContext, /sourceText/u);
+    assert.match(data.appendSystemContext, /xmy_mask_office_read.*question/u);
     assert.match(data.appendSystemContext, /xmy_mask_send_media/u);
     assert.doesNotMatch(data.appendSystemContext, /NO_REPLY/u);
     assert.doesNotMatch(data.appendSystemContext, /columbus\.travel-products|app_[a-z0-9]+/iu);
@@ -409,6 +416,18 @@ test('Mask reviews OPC results before submitting selected originals to the verif
   }
   assert.equal((await select('invalid', [1])).mediaSubmitted, 0);
   assert.deepEqual(downloads, []);
+  const review = tools.find(tool => tool.name === 'xmy_mask_office_read');
+  const inspected = JSON.parse((await review.execute('inspect', {
+    id: matching.candidates[1].readId, question: '核对团期',
+  })).content[0].text);
+  assert.equal(inspected.text, '海报上的团期为周六');
+  assert.equal(inspections.length, 1);
+  assert.equal(inspections[0].original, sources[1]);
+  assert.equal(inspections[0].mime, 'image/png');
+  assert.match(inspections[0].prompt, /核对团期/u);
+  assert.doesNotMatch(inspections[0].prompt, /https:|fixture-token/u);
+  assert.deepEqual(downloads, [sources[1]]);
+  assert.deepEqual(delivery, []);
   const receipt = await select(matching.batch, [2, 2, 3]);
   assert.equal(receipt.mediaSubmitted, 2);
   assert.deepEqual(downloads, sources.slice(1));
@@ -472,7 +491,9 @@ test('Mask reviews OPC results before submitting selected originals to the verif
   assert.equal(ambiguous.batch, undefined);
   assert.equal(ambiguous.candidates[0].viewOnly, true);
   const photo = await read({ id: ambiguous.candidates[0].readId });
-  assert.match(photo.nativeFile, /^opc-[\da-f-]+\.png$/u);
+  assert.equal(photo.kind, 'image');
+  assert.equal(photo.text, '海报上的团期为周六');
+  assert.doesNotMatch(JSON.stringify(photo), /https:|opc-.*png|fixture-token/u);
   assert.equal(delivery.length, 2);
 
   // A session lookup failure should never turn a completed paid task into a failed dispatch.

@@ -101,7 +101,7 @@ function transaction(db, work) {
   }
 }
 
-export function readLimited(root, input, limit = attachmentLimit) {
+export function readLimited(root, input, limit = attachmentLimit, prefixBytes = limit) {
   const path = ordinaryPath(root, input);
   const expected = lstatSync(path);
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
@@ -109,9 +109,9 @@ export function readLimited(root, input, limit = attachmentLimit) {
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.nlink !== 1 || stat.dev !== expected.dev || stat.ino !== expected.ino ||
         relative(path, realpathSync(path)) !== '' || stat.size > limit) throw new Error('File unavailable or too large');
-    const data = Buffer.alloc(stat.size);
+    const data = Buffer.alloc(Math.min(stat.size, prefixBytes));
     let length = 0;
-    while (length < stat.size) {
+    while (length < data.length) {
       const count = readSync(fd, data, length, data.length - length, length);
       if (!count) throw new Error('File changed during read');
       length += count;
@@ -146,14 +146,14 @@ function ownedFile(state, principalId, file) {
   return path;
 }
 
-export function readInboundAttachment(stateDirectory, identity, attachment) {
+export function readInboundAttachment(stateDirectory, identity, attachment, prefixBytes) {
   if (!validMemoryOwner(identity) || typeof attachment?.path !== 'string' || !isAbsolute(attachment.path)) {
     throw new Error('附件来源与当前微信身份不匹配');
   }
   const state = stateRoot(stateDirectory);
   try {
     const staging = ordinaryPath(state, nativeStagingRoot(state, identity.accountId), true);
-    return readLimited(staging, attachment.path, attachmentLimit);
+    return readLimited(staging, attachment.path, attachmentLimit, prefixBytes);
   } catch (error) {
     throw new Error('附件来源不在当前微信账号的暂存区，或文件不可安全读取', { cause: error });
   }
