@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { runOffice } from '../plugins/xmy-mask-native/office/tool.mjs';
 import maskPlugin from '../plugins/xmy-mask-native/index.mjs';
 import { nativeSessionWorkspace } from '../plugins/xmy-mask-native/weixin/managed-turn.mjs';
 import { createSharedWechatResolver, sharedWechatManagesAccount } from '../plugins/xmy-mask-native/weixin/shared-identities.mjs';
@@ -231,7 +232,15 @@ test('Mask reviews OPC results before submitting selected originals to the verif
       const pending = 'event: workflow_pending_input\ndata: ' + JSON.stringify({ question }) + '\n\n';
       return new Response(pending + 'event: done\ndata: {"ok":true}\n\n', { headers: { 'content-type': 'text/event-stream' } });
     }
-    const content = body.message === '比较两个团' ? { display_messages: [
+    const content = body.message === '冲突海报' ? { display_messages: [
+      { content: '第一团', media: [{ type: 'image', url: sources[0] }] },
+      { content: '第二团', media: [{ type: 'image', url: sources[0] }] },
+    ] } : body.message === '给我活动策划' ? {
+      content: '活动方案见文档。', media: [
+        { type: 'file', url: 'https://docs.example.invalid/plan?signature=hidden', name: '民宿周末活动.docx' },
+        { type: 'file', url: 'https://docs.example.invalid/budget', name: '预算.csv' },
+      ],
+    } : body.message === '比较两个团' ? { display_messages: [
       { content: '杭州起止 5990 元', media: [{ type: 'image', url: sources[0], title: '杭州双飞' }] },
       { content: '长沙起止 4980 元', media: [
         { type: 'image', url: sources[1], title: '长沙亲子团' },
@@ -264,7 +273,16 @@ test('Mask reviews OPC results before submitting selected originals to the verif
         },
       } },
       channel: { media: {
-        async readRemoteMediaBuffer({ url }) { downloads.push(url); return { contentType: 'image/png', buffer: Buffer.from(url) }; },
+        async readRemoteMediaBuffer({ url }) {
+          downloads.push(url);
+          if (url.includes('/plan?')) {
+            const { data } = await runOffice({ input: { format: 'docx', title: '民宿周末活动',
+              sections: [{ heading: '执行方案', text: '17:35 在院子里集合，领取蓝色手环。' }] } });
+            return { contentType: 'application/octet-stream', buffer: Buffer.from(data) };
+          }
+          if (url.endsWith('/budget')) return { contentType: 'text/csv', buffer: Buffer.from('早鸟票,239') };
+          return { contentType: 'image/png', buffer: Buffer.from(url) };
+        },
       } },
     },
     on(name, handler, options) { hooks.set(name, { handler, options }); },
@@ -372,7 +390,7 @@ test('Mask reviews OPC results before submitting selected originals to the verif
   assert.deepEqual(delivery, []);
   const matching = await execute({ capabilityId, query: '比较两个团' });
   assert.equal(matching.sourceText, '杭州起止 5990 元\n\n长沙起止 4980 元');
-  assert.deepEqual(matching.candidates, [
+  assert.deepEqual(matching.candidates.map(({ readId, ...fields }) => fields), [
     { index: 1, kind: 'image', label: '杭州双飞', source: '杭州起止 5990 元' },
     { index: 2, kind: 'image', label: '长沙亲子团', source: '长沙起止 4980 元' },
     { index: 3, kind: 'image', label: '第二页', source: '长沙起止 4980 元' },
@@ -427,6 +445,41 @@ test('Mask reviews OPC results before submitting selected originals to the verif
   assert.doesNotMatch(JSON.stringify(details), /poster\.example|fixture-token|mediaUrl|signature=private|MEDIA:|private\/path/u);
   assert.equal(delivery.length, 1);
   assert.ok(delivery.every(item => item.mediaUrl && !item.text));
+  const reader = (ctx = context) => factory.create(ctx).find(t => t.name === 'xmy_mask_office_read');
+  const read = async (args, tool = reader()) => JSON.parse((await tool.execute('view', args)).content[0].text);
+  const before = downloads.length;
+  const plan = await execute({ capabilityId: 'opc/app_copy', query: '给我活动策划' });
+  const afterDispatch = calls.length;
+  const [doc, csv] = plan.candidates;
+  assert.ok(doc.readId && csv.readId);
+  assert.equal(downloads.length, before);
+  const list = await read({});
+  assert.doesNotMatch(JSON.stringify([plan, list]), /signature=|fixture-token|https?:|MEDIA:/u);
+  assert.ok(list.files.some(item => item.id === doc.readId && item.name.includes('民宿周末活动')));
+  const text = list.files.find(item => item.name.includes('晚风吹过湘江'));
+  assert.equal((await read({ id: text.id })).text, '晚风吹过湘江。');
+  assert.match((await read({ id: doc.readId })).text, /17:35.*蓝色手环/u);
+  assert.equal(downloads.length, before + 1);
+  assert.equal(delivery.length, 1, 'reading does not send the original');
+  assert.equal((await select(plan.batch, [1])).mediaSubmitted, 1);
+  assert.equal((await select(plan.batch, [1])).mediaSubmitted, 0);
+  assert.match((await read({ id: doc.readId })).text, /蓝色手环/u);
+  assert.equal(downloads.length, before + 1, 'the inspected original was reused');
+  assert.match((await read({ id: csv.readId })).text, /早鸟票,239/u);
+  assert.equal(delivery.length, 2);
+  assert.equal(calls.length, afterDispatch, 'later reads do not dispatch again');
+  const ambiguous = await execute({ capabilityId, query: '冲突海报' });
+  assert.equal(ambiguous.batch, undefined);
+  assert.equal(ambiguous.candidates[0].viewOnly, true);
+  const photo = await read({ id: ambiguous.candidates[0].readId });
+  assert.match(photo.nativeFile, /^opc-[\da-f-]+\.png$/u);
+  assert.equal(delivery.length, 2);
+
+  // A session lookup failure should never turn a completed paid task into a failed dispatch.
+  entry.sessionRoot = undefined;
+  assert.deepEqual(await execute({ capabilityId: 'opc/app_copy', query: copy }),
+    { action: 'completed', sourceText: '晚风吹过湘江。' });
+  assert.equal((await read({ id: doc.readId })).status, 'unavailable');
 });
 
 test('an invalid snapshot cannot reserve historical ownership of an unused session', t => {

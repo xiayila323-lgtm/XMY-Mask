@@ -173,6 +173,7 @@ test('an updated summary cannot relabel a previous product or a shared image', a
   const result = await client.dispatch(capabilityId, prompt, 'replacement');
   assert.equal(result.reply, '杭州团\n\n昆明团\n\n丽江团');
   assert.deepEqual(result.mediaUrls, [changed]);
+  assert.deepEqual(result.viewOnly, [{ url: shared, image: true }]);
   assert.deepEqual(result.mediaHints.get(changed), { source: '杭州团' });
 });
 

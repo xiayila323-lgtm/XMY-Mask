@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { writeFile } from 'node:fs/promises';
+import { lstat, writeFile } from 'node:fs/promises';
 import { extname, isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readColumbusToken } from '../columbus.mjs';
@@ -25,6 +25,7 @@ const documentExtensions = new Map([
   ['application/vnd.openxmlformats-officedocument.presentationml.presentation', '.pptx'],
   ['application/msword', '.doc'], ['application/vnd.ms-excel', '.xls'], ['application/vnd.ms-powerpoint', '.ppt'],
   ['application/pdf', '.pdf'], ['text/plain', '.txt'], ['text/markdown', '.md'], ['text/csv', '.csv'],
+  ['text/tab-separated-values', '.tsv'], ['audio/wav', '.wav'], ['audio/mp4', '.m4a'], ['video/webm', '.webm'],
   ['video/mp4', '.mp4'], ['audio/mpeg', '.mp3'], ['application/zip', '.zip'],
 ]);
 
@@ -35,7 +36,14 @@ function mediaExtension(item, contentType, buffer) {
   const start = Buffer.from(buffer.subarray(0, 512)).toString('utf8').trimStart();
   if (/^<(?:!doctype\s+html|html|head|body|form)\b/iu.test(start) ||
       /^\{\s*"(?:error|detail|code|message|status|ok)"\s*:/iu.test(start)) return;
-  if (item.image || imageExtensions.has(type)) return imageExtensions.get(type);
+  if (imageExtensions.has(type)) return imageExtensions.get(type);
+  if (!type || type === 'application/octet-stream') {
+    if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return '.jpg';
+    if (buffer.subarray(0, 8).toString('hex') === '89504e470d0a1a0a') return '.png';
+    if (/^GIF8[79]a/u.test(start)) return '.gif';
+    if (start.startsWith('RIFF') && start.slice(8, 12) === 'WEBP') return '.webp';
+  }
+  if (item.image) return;
   // Office downloads are sometimes served as opaque bytes or ZIP. Never use a remote filename as a path.
   if (!type || type === 'application/octet-stream' || type === 'application/zip') {
     const advertised = documentExtensions.get(item.mime?.split(';')[0].trim().toLowerCase());
@@ -84,17 +92,26 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     return session.getSessionEntryAsync({ agentId: 'mask', sessionKey, readConsistency: 'latest' });
   }
 
-  function officeTools(owner, context, assertCurrent) {
+  function workspaceAccess(owner, context, assertCurrent) {
     let sessionId = context.sessionId;
-    async function workspace(writing = true) {
+    return async (writing = false) => {
       const entry = await sessionEntry(owner.sessionKey);
       assertCurrent();
       const root = nativeSessionWorkspace(current(context), stateDirectory, owner.storageKey);
       sessionId ??= entry?.sessionId;
       if (!sessionId || entry?.sessionId !== sessionId || !hasWorkspace(entry, root) ||
-          (writing && (entry.permissionMode === 'read-only' || !trustedDelivery(owner, context)))) {
-        throw new Error('Office delivery requires the current writable WeChat session');
+          (writing && entry.permissionMode === 'read-only')) {
+        throw new Error('Current workspace unavailable');
       }
+      return { root, sessionId };
+    };
+  }
+
+  function officeTools(owner, context, assertCurrent) {
+    const access = workspaceAccess(owner, context, assertCurrent);
+    async function workspace() {
+      const { root } = await access(true);
+      if (!trustedDelivery(owner, context)) throw new Error('Unverified delivery');
       return root;
     }
     const writer = createOfficeTool({
@@ -111,10 +128,59 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
         }
       },
     });
-    return [writer, inbox.reader(owner, async () => {
-      await workspace(false);
-      return sessionId;
-    })];
+    return [writer, inbox.reader(owner, access, (item, signal) =>
+      stageOpc(item, access, () => { signal?.throwIfAborted(); assertCurrent(); }, signal))];
+  }
+
+  async function rememberResult(result, owner, context, assertCurrent) {
+    try {
+      const { sessionId } = await workspaceAccess(owner, context, assertCurrent)();
+      inbox.rememberResult(owner, sessionId, result);
+    } catch {
+      // The task already ran. A missing reference must not trigger a second dispatch.
+      assertCurrent();
+      logException(report, 'opc-reference', 'Could not index this result');
+    }
+  }
+
+  // A read and a send can race. Both use the same verified original, but only
+  // deliverOpcMedia has the live delivery handle and may submit it to WeChat.
+  async function stageOpc(item, access, check, signal) {
+    let phase = 'verify';
+    try {
+      check();
+      if (!item.local) {
+        item.loading ??= (async () => {
+          const url = new URL(item.url);
+          if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error('Invalid media URL');
+          phase = 'download';
+          const { buffer, contentType } = await opc.readMedia({
+            url: item.url, requireHttps: url.protocol === 'https:',
+            beforeRequest: check, requestInit: { signal },
+          });
+          phase = 'validate';
+          const extension = mediaExtension(item, contentType, buffer);
+          if (!extension) throw new Error('OPC media is empty or invalid');
+          phase = 'save';
+          const { root } = await access(true);
+          check();
+          const path = join(root, 'opc-' + randomUUID() + extension);
+          await writeFile(path, buffer, { flag: 'wx', mode: 0o600, signal });
+          item.local = { path, stat: await lstat(path) };
+          delete item.url;
+        })().finally(() => { delete item.loading; });
+        await item.loading;
+      }
+      check();
+      const { root } = await access();
+      const { path, stat } = item.local;
+      ownedAttachment(stateDirectory, undefined, path, root);
+      const currentStat = await lstat(path);
+      if (['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'].some(key => currentStat[key] !== stat[key])) return;
+      return path;
+    } catch {
+      logException(report, 'opc-media', 'OPC media failed during ' + phase);
+    }
   }
 
   // Mask writes the final answer. Only original files use the live WeChat delivery handle.
@@ -130,36 +196,10 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
       assertCurrent();
     }
 
-    async function stage(item) {
-      let phase = 'verify';
-      try {
-        check();
-        const url = new URL(item.url);
-        if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error('Invalid media URL');
-        phase = 'download';
-        const { buffer, contentType } = await opc.readMedia({
-          url: item.url, requireHttps: url.protocol === 'https:',
-          beforeRequest: check, requestInit: { signal },
-        });
-        phase = 'validate';
-        const extension = mediaExtension(item, contentType, buffer);
-        if (!extension) throw new Error('OPC media is empty or invalid');
-        check();
-        phase = 'save';
-        const workspace = nativeSessionWorkspace(current(context), stateDirectory, owner.storageKey);
-        const path = join(workspace, 'opc-' + randomUUID() + extension);
-        await writeFile(path, buffer, { flag: 'wx', mode: 0o600 });
-        return path;
-      } catch {
-        // A downloader error may include signed links in its message, stack, code or stderr.
-        logException(report, 'opc-media', 'OPC media failed during ' + phase);
-      }
-    }
-
     try {
       check();
-      const workspace = nativeSessionWorkspace(current(context), stateDirectory, owner.storageKey);
-      if (!hasWorkspace(await sessionEntry(owner.sessionKey), workspace)) return unavailable;
+      const access = workspaceAccess(owner, context, assertCurrent);
+      await access(true);
       check();
       let unreadable = 0;
       let unconfirmed = 0;
@@ -170,7 +210,7 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
       const downloads = Array.from({ length: Math.min(downloadConcurrency, media.length) }, async () => {
         while (!finished && next < media.length) {
           const index = next++;
-          staged[index].resolve(await stage(media[index]));
+          staged[index].resolve(await stageOpc(media[index], access, check, signal));
         }
       });
       try {
@@ -360,5 +400,5 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     }
   }
 
-  return { reply, restoreWorkspace, memoryOwner, officeTools, deliverOpcMedia, normalizeReplyMedia, sending, sent: reminders.sent };
+  return { reply, restoreWorkspace, memoryOwner, officeTools, rememberResult, deliverOpcMedia, normalizeReplyMedia, sending, sent: reminders.sent };
 }

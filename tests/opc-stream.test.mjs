@@ -203,6 +203,19 @@ test('OPC falls back to the visible workflow text for the same attachment-only m
   }
 });
 
+test('visible attachments include named documents, text, audio and video without treating arbitrary links as files', async () => {
+  const url = 'https://cdn.example.invalid/';
+  const answer = await parse(['done', { ok: true, attachments: [
+    { download_url: url + '1', file_name: '策划.docx' },
+    { url: url + '2', mime: 'text/csv' },
+    { url: url + 'clip.mp4', type: 'video' },
+    { url: url + 'speech.mp3', kind: 'audio' },
+    { url: url + 'homepage', type: 'link' },
+    { url: url + 'hidden.docx', data_only: true },
+  ] }]);
+  assert.deepEqual(answer.files.map(x => x.name), ['策划.docx', '2', 'clip.mp4', 'speech.mp3']);
+});
+
 test('OPC hidden or unfinished results cannot leak via partial chunks or completion metadata', async () => {
   const partial = ['chunk', { delta: '内部数据' }];
   for (const event of [

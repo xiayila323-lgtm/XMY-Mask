@@ -65,15 +65,17 @@ function sseEvent(block) {
   return { name, data };
 }
 
-function attachment(item) {
+function attachment(item, explicit) {
   const source = item?.url ?? item?.download_url ?? item?.src ?? item?.href;
   if (typeof source !== 'string') return;
   const url = URL.parse(source);
   if (!url || !['https:', 'http:'].includes(url.protocol) || url.username || url.password) return;
-  const type = item.type ?? item.kind;
+  const type = String(item.type ?? item.kind ?? '').toLowerCase();
   const mime = String(item.mime_type ?? item.mime ?? '').split(';')[0].trim().toLowerCase();
   if (type === 'image' || mime.startsWith('image/')) return url.href;
-  if (type !== 'file' && type !== 'document' && !mime.startsWith('application/')) return;
+  if (!['file', 'document', 'audio', 'video'].includes(type) && !/^(?:application|audio|video|text)\//u.test(mime) &&
+      !(explicit && !type && (item.download_url || item.name || item.file_name || item.filename ||
+        /\.(?:docx|xlsx|pptx|pdf|md|txt|csv|tsv|png|jpe?g|gif|webp|mp3|mp4|m4a|wav|webm)$/iu.test(url.pathname)))) return;
   let name = item.name ?? item.file_name ?? item.filename;
   if (typeof name !== 'string' || !name.trim()) {
     name = url.pathname.split('/').pop();
@@ -108,7 +110,7 @@ function finalContent(data, media = new Map()) {
     if (value.data_only || (value.role && value.role !== 'assistant')) return;
     const attached = [];
     for (const item of [value, value.media, value.attachments].flat()) {
-      const file = !item?.data_only && (!item?.role || item.role === 'assistant') && attachment(item);
+      const file = !item?.data_only && (!item?.role || item.role === 'assistant') && attachment(item, item !== value);
       if (!file) continue;
       const url = file.url ?? file;
       const entry = media.get(url) ?? { file };
@@ -287,13 +289,17 @@ export async function readOpcResult(body, { signal, onProgress } = {}) {
   const files = [];
   const reply = sections.join('\n\n');
   const mediaHints = new Map();
+  const viewOnly = [];
   for (const [url, { file, label, source, ambiguous }] of media) {
-    if (ambiguous) continue;
+    if (ambiguous) {
+      viewOnly.push(typeof file === 'string' ? { url, image: true } : file);
+      continue;
+    }
     (typeof file === 'string' ? mediaUrls : files).push(file);
     const group = source && source !== reply && reply.includes(source) ? source : undefined;
     if (label || group) mediaHints.set(url, { ...(label && { label }), ...(group && { source: group }) });
   }
   const action = done.finished ? 'cancelled' : questions.size ? 'needs_input' : (reply || media.size) ? 'completed' : 'empty';
   return { action, ...(reply && { reply }), ...(mediaUrls.length && { mediaUrls }), ...(files.length && { files }),
-    ...(mediaHints.size && { mediaHints }) };
+    ...(mediaHints.size && { mediaHints }), ...(viewOnly.length && { viewOnly }) };
 }

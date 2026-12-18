@@ -30,15 +30,15 @@ const require = createRequire(pluginDir ? join(pluginDir, 'package.json') : impo
 const render = { pptx: slides, docx: document, pdf: document, xlsx: spreadsheet, csv: spreadsheet, md: plainText, txt: plainText };
 try {
   if (workerData.attachment) {
-    const { readInboundAttachment } = await import('../personal-data.mjs');
-    const { extract } = await import('./extract.mjs');
+    const { readInboundAttachment, readLimited } = await import('../personal-data.mjs');
+    const { extract, textPage } = await import('./extract.mjs');
     const { stateDirectory, owner, attachment, offset } = workerData;
-    const data = readInboundAttachment(stateDirectory, owner, attachment);
-    const body = await extract(data, attachment.format, require);
-    let end = Math.min(body.length, offset + 12000);
-    if (end < body.length && /[\uD800-\uDBFF]/u.test(body[end - 1])) end--;
-    const text = body.slice(offset, end);
-    parentPort.postMessage({ text, nextOffset: end < body.length ? end : null });
+    // Only the verified reader supplies a workspace root. A model never specifies a path.
+    const data = attachment.workspace ? readLimited(attachment.workspace, attachment.path) :
+      readInboundAttachment(stateDirectory, owner, attachment);
+    const body = ['docx', 'xlsx', 'pptx'].includes(attachment.format) ?
+      await extract(data, attachment.format, require) : new TextDecoder('utf-8', { fatal: true }).decode(data);
+    parentPort.postMessage(textPage(body, offset));
   } else {
     const data = await render[input.format](input, require);
     parentPort.postMessage({ data });

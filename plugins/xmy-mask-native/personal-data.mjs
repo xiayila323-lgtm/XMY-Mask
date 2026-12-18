@@ -101,7 +101,7 @@ function transaction(db, work) {
   }
 }
 
-function readLimited(root, input, limit) {
+export function readLimited(root, input, limit = attachmentLimit) {
   const path = ordinaryPath(root, input);
   const expected = lstatSync(path);
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));

@@ -1,10 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import JSZip from 'jszip';
+import { runOffice } from '../plugins/xmy-mask-native/office/tool.mjs';
 import { createOfficialWechatTurn } from '../plugins/xmy-mask-native/weixin/official-turn.mjs';
 import { openWorkbench } from '../plugins/xmy-mask-native/weixin/workbench.mjs';
 import { createPersonalTools } from '../plugins/xmy-mask-native/personal-data.mjs';
@@ -483,6 +485,8 @@ test('verified workbench reconnect retains legacy memory and files but sends onl
   assert.deepEqual(await old.send(file), { cancel: true });
   const sent = [];
   const writer = office(f, 'renewed-im-bot', async ({ mediaUrl }) => sent.push(mediaUrl), sender);
+  const note = (await writer.read({})).files.find(item => item.name === 'note.txt');
+  assert.equal((await writer.read({ id: note.id })).text, 'private');
   const receipt = await writer.write({ format: 'txt', title: '更新', sections: [{ heading: '记录', text: '已重连' }] });
   assert.equal(receipt.delivery, 'submitted');
   assert.deepEqual(sent, [join(old.root, receipt.filename)]);
@@ -500,6 +504,8 @@ test('verified workbench reconnect retains legacy memory and files but sends onl
   assert.equal((await next.call(get)).memory?.text, 'updated');
   assert.equal(next.root, old.root);
   assert.equal(await next.send(file), undefined);
+  assert.equal((await office(f, 'again-im-bot', undefined, sender).read({ id: note.id })).text, 'private');
+  assert.equal((await writer.read({ id: note.id })).status, 'unavailable');
 });
 
 test('upgrade restores a verified workspace before any new chat, without re-sending old messages', async t => {
@@ -653,8 +659,9 @@ test('unbound native WeChat users get their own office files, without shared acc
   assert.equal(sent.length, 1);
 });
 
-test('office reads only verified inbound attachments for this account and session, including later turns', async () => {
+test('office lists its own drafts alongside verified WeChat uploads and paginates both', async t => {
   const f = fixture();
+  t.after(() => rmSync(f.state, { recursive: true, force: true }));
   await Promise.all([f.incoming('one'), f.incoming('two')]);
   let data;
   const a = office(f, 'one', async ({ mediaUrl }) => { data = readFileSync(mediaUrl); });
@@ -668,22 +675,135 @@ test('office reads only verified inbound attachments for this account and sessio
   await f.incoming('one', { media: [{ path }] });
   await f.incoming('one', { Body: '帮我复盘周报' });
   const { files } = await a.read({});
-  assert.equal(files.length, 1);
-  const [{ id, name }] = files;
-  assert.equal(name, '周报.docx');
+  assert.equal(files.length, 2);
+  const { id } = files.find(file => file.name === '周报.docx');
+  const draft = files.find(file => file.name.startsWith('回顾'));
+  assert.notEqual(id, draft.id);
   const page = await a.read({ id });
   assert.match(page.text, /第一周/u);
   assert.equal(page.nextOffset, 12000);
   const tail = await a.read({ id, offset: page.nextOffset });
   assert.match(tail.text, /末行/u);
   assert.equal(tail.nextOffset, null);
+  const draftTail = await a.read({ id: draft.id, offset: page.nextOffset });
+  assert.equal(draftTail.text, tail.text);
+  assert.equal(draftTail.nextOffset, null);
   assert.deepEqual(await b.read({}), { files: [] });
   assert.equal((await b.read({ id })).status, 'unavailable');
+  assert.equal((await b.read({ id: draft.id })).status, 'unavailable');
   assert.equal((await b.read({ path })).status, 'unavailable');
   await f.incoming('two', { media: [{ path }] });
   assert.deepEqual(await b.read({}), { files: [] });
   f.saved.get(a.context.sessionKey).sessionId = 'next-session';
   assert.equal((await a.read({ id })).status, 'unavailable');
+  assert.equal((await a.read({ id: draft.id })).status, 'unavailable');
+});
+
+test('OPC read references stay private and never send, even during a simultaneous review or a session change', async t => {
+  let downloads = 0;
+  const f = fixture(undefined, { opc: { async readMedia() {
+    downloads++;
+    if (downloads === 2) f.saved.get(a.context.sessionKey).sessionId = 'changed';
+    return { buffer: Buffer.from('%PDF-1.7\nfixture'), contentType: 'application/pdf' };
+  } } });
+  t.after(() => rmSync(f.state, { recursive: true, force: true }));
+  await Promise.all([f.incoming('one'), f.incoming('two')]);
+  const a = office(f, 'one', undefined);
+  const b = office(f, 'two', undefined);
+  const candidates = [{ label: '活动.pdf' }, { label: '行程.pdf' }];
+  const items = candidates.map((_, i) => ({ url: 'https://docs.example.invalid/' + i + '?signature=not-visible' }));
+  await f.hooks.rememberResult({ name: '策划', sourceText: '周末安排', items, candidates },
+    f.hooks.memoryOwner(a.context), a.context, () => {});
+  const id = candidates[0].readId;
+  assert.ok(id);
+  assert.deepEqual(await b.read({}), { files: [] });
+  assert.equal((await b.read({ id })).status, 'unavailable');
+  assert.equal(downloads, 0);
+  const [first, second] = await Promise.all([a.read({ id }), a.read({ id })]);
+  assert.equal(downloads, 1);
+  assert.match(first.nativeFile, /^opc-[a-f0-9-]+\.pdf$/u);
+  assert.deepEqual(first, second);
+  assert.doesNotMatch(JSON.stringify(first), /signature|https:|workspaces/u);
+  assert.equal((await a.read({ id: candidates[1].readId })).status, 'unavailable');
+  assert.equal(items[1].local, undefined);
+  assert.equal((await a.read({ id })).status, 'unavailable');
+  assert.equal(f.replies.size, 0);
+});
+
+async function wordFixture(text) {
+  const { data } = await runOffice({ input: {
+    format: 'docx', title: '民宿周末会客厅', sections: [{ heading: '活动安排', text }],
+  } });
+  return Buffer.from(data);
+}
+
+test('a later WeChat turn can build a real PPT from the delivered OPC Word without another download or upload', async t => {
+  const buffer = await wordFixture('周六傍晚邀请十五位客人在庭院围炉煮茶');
+  let downloads = 0;
+  const f = fixture(undefined, { opc: { async readMedia() {
+    downloads++;
+    return { buffer, contentType: 'application/octet-stream' };
+  } } });
+  t.after(() => rmSync(f.state, { recursive: true, force: true }));
+  await f.incoming('one', { Body: '帮我策划一场民宿活动' });
+  const receipt = await f.deliver('one', { files: [{
+    name: '民宿周末会客厅活动执行方案.docx', url: 'https://cdn.example.invalid/file?signature=private',
+  }] });
+  assert.equal(receipt.mediaSubmitted, 1);
+  const [{ mediaUrl: original }] = f.replies.get('one');
+  assert.deepEqual(readFileSync(original), buffer);
+
+  await f.incoming('one', { Body: '用丘比特刚才那版方案做一个 PPT' });
+  const sent = [];
+  const a = office(f, 'one', async ({ mediaUrl }) => sent.push(mediaUrl));
+  const { files } = await a.read({});
+  assert.equal(files.length, 1);
+  assert.doesNotMatch(JSON.stringify(files), /https:|signature|xmy-native-workspaces/u);
+  const page = await a.read({ id: files[0].id });
+  assert.match(page.text, /周六傍晚邀请十五位客人在庭院围炉煮茶/u);
+  assert.equal(page.nextOffset, null);
+  assert.equal(sent.length, 0);
+  const ppt = await a.write({ format: 'pptx', title: '活动执行', sections: [{ heading: '流程', text: page.text }] });
+  assert.equal(ppt.delivery, 'submitted');
+  assert.deepEqual(sent, [join(dirname(original), ppt.filename)]);
+  const deck = await JSZip.loadAsync(readFileSync(sent[0]), { checkCRC32: true });
+  assert.match(await deck.file('ppt/slides/slide2.xml').async('string'), /周六傍晚邀请十五位客人在庭院围炉煮茶/u);
+  assert.equal(downloads, 1);
+  assert.equal(f.replies.get('one').length, 1);
+  assert.deepEqual(readFileSync(original), buffer);
+});
+
+test('legacy OPC files require the verified workspace, including after a link replaces a listed file', async t => {
+  const f = fixture();
+  t.after(() => rmSync(f.state, { recursive: true, force: true }));
+  await Promise.all([f.incoming('one'), f.incoming('two')]);
+  const a = office(f, 'one', async () => {});
+  const b = office(f, 'two', async () => {});
+  const home = f.saved.get(a.context.sessionKey).sessionRoot;
+  const other = f.saved.get(b.context.sessionKey).sessionRoot;
+  const name = 'opc-34e6c1ca-54dc-40d6-8f5a-218dbf78fe2a.docx';
+  const path = join(home, name);
+  writeFileSync(path, await wordFixture('旧版方案原文'));
+  const { files } = await a.read({});
+  assert.equal(files.length, 1);
+  const [{ id }] = files;
+  assert.match((await a.read({ id })).text, /旧版方案原文/u);
+  assert.deepEqual(await b.read({}), { files: [] });
+  assert.equal((await b.read({ id })).status, 'unavailable');
+  const foreign = join(other, name);
+  writeFileSync(foreign, await wordFixture('另一位主理人的材料'));
+  assert.equal((await b.read({ id })).status, 'unavailable');
+  for (const args of [{ id, path: foreign }, { id: foreign }, { id: '../' + name }]) {
+    assert.equal((await a.read(args)).status, 'unavailable');
+  }
+  unlinkSync(path);
+  linkSync(foreign, path);
+  assert.equal((await a.read({ id })).status, 'unavailable');
+  assert.deepEqual(await a.read({}), { files: [] });
+  unlinkSync(path);
+  symlinkSync(process.platform === 'win32' ? other : foreign, path, process.platform === 'win32' ? 'junction' : 'file');
+  assert.equal((await a.read({ id })).status, 'unavailable');
+  assert.deepEqual(await a.read({}), { files: [] });
 });
 
 test('owned native reply paths reach Tencent without a file URI', async () => {

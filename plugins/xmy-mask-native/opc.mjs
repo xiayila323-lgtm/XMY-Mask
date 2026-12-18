@@ -211,5 +211,6 @@ export function createOpcClient({ origin, companyId }, readToken, fetchImpl = (.
       clearTimeout(total);
     }
   }
-  return { list, dispatch, currentToken };
+  const nameFor = id => directory?.result.capabilities.find(app => app.id === id)?.name;
+  return { list, dispatch, currentToken, nameFor };
 }

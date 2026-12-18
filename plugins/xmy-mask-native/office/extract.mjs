@@ -4,6 +4,12 @@ const invalid = () => { throw new Error('Invalid or unsupported Office file'); }
 const relationId = attributes => attributes[Object.keys(attributes).find(key => key.endsWith(':id'))];
 const tooLarge = () => { throw new RangeError('Office file too large'); };
 
+export function textPage(body, offset) {
+  let end = Math.min(body.length, offset + 12000);
+  if (end < body.length && /[\uD800-\uDBFF]/u.test(body[end - 1])) end--;
+  return { text: body.slice(offset, end), nextOffset: end < body.length ? end : null };
+}
+
 // Only callers below select parts. Relationship targets never become arbitrary paths.
 export async function extract(data, format, require) {
   const { SaxesParser } = require('saxes');
