@@ -277,6 +277,7 @@ function registerShared(api, config) {
       });
     }
     api.on('reply_dispatch', stock.reply, { eligibleDispatchKinds: ['agent'] });
+    if (workbench) api.on('llm_output', stock.modelOutput);
     api.on('reply_payload_sending', stock.normalizeReplyMedia);
     api.on('message_sending', stock.sending);
     api.on('message_sent', stock.sent);

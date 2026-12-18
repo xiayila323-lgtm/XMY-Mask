@@ -89,6 +89,51 @@ test('workbench queues the correct owners, only sends after applied and persists
   assert.equal(f.calls.length, 9);
 });
 
+test('assistant usage stays with the delivered message across retries and restarts', async t => {
+  const f = fixture(t, (_, n) => n === 3 ? new Response(null, { status: 503 }) : success());
+  const a = bind('one');
+  const usage = { input: 1000, cacheRead: 180, cacheWrite: 20, output: 350, total: 1550, cost: { total: 99 } };
+  const reply = { id: user.id, content: '建议先去大理。', usage };
+  f.wb.bound(a);
+  f.wb.userMessage(owner(a), { ...user, role: 'assistant', usage });
+  f.wb.assistantMessage(owner(a), reply);
+  await f.wb.flush();
+  const [, inbound, sent] = f.calls;
+  assert.equal(inbound.data.role, 'user');
+  assert.ok(!('usage' in inbound.data));
+  assert.notEqual(sent.data.message_id, inbound.data.message_id);
+  assert.equal(sent.url, origin + '/api/mask/robot/message');
+  assert.deepEqual(sent.data, { ...inbound.data, role: 'assistant', content: reply.content,
+    message_id: sent.data.message_id, usage: { input_tokens: 1200, output_tokens: 350, total_tokens: 1550 } });
+  f.restart();
+  f.advance(1000);
+  f.wb.assistantMessage(owner(a), reply);
+  await f.wb.flush();
+  assert.equal(f.calls.length, 4);
+  assert.equal(f.calls[3].body, sent.body);
+});
+
+test('assistant usage requires valid counters, a current binding and safe message content', async t => {
+  const f = fixture(t);
+  const a = bind('one');
+  f.wb.bound(a);
+  const send = (id, usage, content = '收到', target = owner(a)) =>
+    f.wb.assistantMessage(target, { id, content, usage });
+  const counts = { input: 23, output: 4 };
+  send('missing');
+  send('unknown', { total: 99 });
+  send('negative', { ...counts, cacheRead: -1 });
+  send('string', { ...counts, input: '23' });
+  send('bad-total', { ...counts, total: 1.5 });
+  send('secret', counts, '验证码 123456');
+  send('empty', counts, '');
+  send('stale', counts, '收到', { ...owner(a), savedAt: 'expired' });
+  send('valid', counts);
+  await f.wb.flush();
+  assert.equal(f.calls.length, 2);
+  assert.deepEqual(f.calls[1].data.usage, { input_tokens: 23, output_tokens: 4, total_tokens: 27 });
+});
+
 test('only an applied binding with the precise native grant can reuse a durable phone space', async t => {
   const f = fixture(t, ({ data }) => Response.json({ ok: true, applied: data.robot_id !== 'refused' }));
   const first = bind('first');
@@ -320,8 +365,12 @@ test('gateway service registers only with valid private configuration and runs o
   await jobs.get('callbacks').run();
   assert.equal(calls.length, 2);
   assert.equal(calls[1][0], origin + '/api/mask/robot/message');
+  tools.assistantMessage(owner(bind('one')), { id: 'turn', content: '收到', usage: { input: 12, output: 3 } });
+  await jobs.get('callbacks').run();
+  assert.equal(calls[2][1].role, 'assistant');
+  assert.equal(calls[2][1].usage.total_tokens, 15);
   wb.expired(bind('one'));
   await jobs.get('callbacks').run();
-  assert.equal(calls[2][1].status, 'expired');
+  assert.equal(calls[3][1].status, 'expired');
   assert.ok(!warnings.join(' ').includes(token));
 });

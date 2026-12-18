@@ -49,11 +49,11 @@ function fixture(renderWechatText, {
   const hooks=createOfficialWechatTurn({stateDirectory:state,current:()=>cfg,session,
     route:({accountId,peer})=>({agentId:'mask',sessionKey:key(accountId,peer.id)}),
     resolve, report, renderWechatText, opc, workbench, vision});
-  const incoming=(id,overrides={})=>{
+  const incoming=(id,overrides={},runId)=>{
     const sender='peer-'+id;
     const ctx={AccountId:id,From:sender,To:sender,OriginatingTo:sender,OriginatingChannel:channel,
       Provider:channel,ChatType:'direct',SessionKey:key(id,sender),Body:'你好',...overrides};
-    return hooks.reply({ctx,sessionKey:ctx.SessionKey,sendPolicy:'allow'}, {
+    return hooks.reply({ctx,sessionKey:ctx.SessionKey,sendPolicy:'allow',runId}, {
       cfg,dispatcher:{
         getQueuedCounts:()=>({final:replies.get(id)?.length ?? 0}),
         sendFinalReply(payload){
@@ -84,7 +84,7 @@ function fixture(renderWechatText, {
   return {hooks,state,cfg,saved,replies,incoming,deliver,json,edits:()=>edits};
 }
 
-test('only raw private WeChat input and its own attachment URLs reach the workbench', async () => {
+test('only raw private input and its own attachment URLs reach the workbench without confirmed reply usage', async () => {
   const messages = [];
   const f = fixture(undefined, {
     workbench: { userMessage(owner, data) { messages.push({ owner, data }); } },
@@ -128,23 +128,102 @@ test('only raw private WeChat input and its own attachment URLs reach the workbe
   assert.equal(messages.length, count);
 });
 
+test('identical WeChat replies use their own turn totals only after a matching successful receipt', async () => {
+  const replies = [];
+  const f = fixture(undefined, {
+    workbench: { userMessage() {}, assistantMessage(owner, item) { replies.push([owner.accountId, item]); } },
+  });
+  const content = '收到';
+  const first = '7bb2583f-b2b1-4621-a63a-ed62a984d280', second = '7bb2583f-b2b1-4621-a63a-ed62a984d281';
+  const transport = accountId => ({ accountId, channelId: channel });
+  const sending = (id, runId) => f.hooks.sending({ to: 'peer-' + id, content, metadata: { channel, runId } }, transport(id));
+  const sent = (id, runId, success = true) =>
+    f.hooks.sent({ to: 'peer-' + id, runId, success, content }, transport(id));
+  const capture = (id, usage, kind = 'final') => f.hooks.normalizeReplyMedia({
+    channel, sessionKey: key(id, 'peer-' + id), runId: 'model-' + id, kind, payload: { text: content },
+    usageState: { usage, lastUsage: { input: 1, output: 1 }, contextUsedTokens: 999 },
+  }, transport(id));
+  await Promise.all([f.incoming('one'), f.incoming('two')]);
+  const usage = { input: 31, output: 8 };
+  capture('one', usage);
+  capture('two', { input: 82, output: 4 });
+  await sending('one', first);
+  await sending('two', second);
+  sent('one', second);
+  sent('two', first);
+  sent('two', second, false);
+  sent('two', second);
+  assert.deepEqual(replies, []);
+  sent('one', first);
+  sent('one', first);
+  await f.incoming('two');
+  capture('two', usage, 'tool');
+  await sending('two', second);
+  sent('two', second);
+  assert.deepEqual(replies, [['one', { id: 'model-one', content, usage }]]);
+});
+
+test('same-session replies keep their own usage across out-of-order sends and queued delivery', async () => {
+  const rows = [];
+  const f = fixture(undefined, { workbench: { userMessage() {}, assistantMessage(_owner, item) { rows.push(item); } } });
+  const transport = { channelId: channel, accountId: 'one' };
+  const sessionKey = key('one', 'peer-one');
+  const message = { to: 'peer-one', content: '收到' };
+  const ids = ['7bb2583f-b2b1-4621-a63a-ed62a984d280', '7bb2583f-b2b1-4621-a63a-ed62a984d281'];
+  for (const runId of ids) await f.incoming('one', {}, runId);
+  function output(runId, input) {
+    f.hooks.modelOutput({ runId, sessionId: 'session-one', assistantTexts: [message.content], usage: { input, output: 2 } },
+      { channel, sessionKey });
+  }
+  output(ids[1], 20);
+  output(ids[0], 10);
+  for (const runId of ids) await f.hooks.sending({ ...message, metadata: { channel, runId } }, transport);
+  for (const runId of ids.toReversed()) f.hooks.sent({ ...message, runId, success: true }, transport);
+  assert.deepEqual(rows.map(row => [row.id, row.usage.input]), [[ids[1], 20], [ids[0], 10]]);
+  await f.incoming('one', {}, 'queued');
+  output('queued', 30);
+  await f.hooks.sending(message, { ...transport, sessionKey, conversationId: message.to, runId: 'queued' });
+  assert.equal(await f.hooks.sending(message, transport), undefined);
+  f.hooks.sent({ ...message, success: true }, transport);
+  assert.deepEqual(rows[2], { id: 'queued', content: message.content, usage: { input: 30, output: 2 } });
+});
+
 test('workbench errors never interrupt WeChat or include raw data in diagnostics', async () => {
   const reports = [];
   const f = fixture(undefined, {
     report: row => reports.push(row),
-    workbench: { userMessage() { throw new Error('sensitive failure'); } },
+    workbench: {
+      userMessage() { throw new Error('sensitive failure'); },
+      assistantMessage() { throw new Error('sensitive failure'); },
+    },
   });
   assert.equal(await f.incoming('one'), undefined);
-  assert.deepEqual(reports.map(row => row.source), ['workbench-message']);
+  const context = { channelId: channel, accountId: 'one' };
+  const runId = '7bb2583f-b2b1-4621-a63a-ed62a984d280';
+  const out = { to: 'peer-one', content: '你好' };
+  f.hooks.modelOutput({ runId: 'model', sessionId: 'session-one', assistantTexts: [out.content], usage: { input: 5, output: 2 } },
+    { channel, sessionKey: key('one', out.to) });
+  assert.equal(await f.hooks.sending({ ...out, metadata: { channel, runId } }, context), undefined);
+  f.hooks.sent({ ...out, runId, success: true }, context);
+  assert.deepEqual(reports.map(row => row.source), ['workbench-message', 'workbench-message']);
   assert.doesNotMatch(JSON.stringify(reports), /sensitive failure/u);
 });
 
 if (process.env.XMY_QR_ROUTING_SDK && process.env.XMY_QR_TENCENT_DIST) {
   test('installed Tencent and OpenClaw hooks preserve the workbench message boundary offline', async t => {
     const rows = [];
-    const f = fixture(undefined, { workbench: { userMessage(_owner, data) { rows.push(data); } } });
+    const state = mkdtempSync(join(tmpdir(), 'mask-workbench-hooks-'));
+    const workbench = openWorkbench({ stateDirectory: state, origin: 'https://workbench.example.invalid', token: 'fixture',
+      now: () => 1797100000123,
+      async request(url, init) {
+        if (url.endsWith('/message')) rows.push(JSON.parse(init.body));
+        return Response.json({ ok: true, applied: true });
+      } });
+    t.after(() => { workbench.close(); rmSync(state, { recursive: true, force: true }); });
+    workbench.bound({ accountId: 'one', senderId: 'peer-one', savedAt: '2026-12-01T09:00:00.000Z', mobile: '139' + '0'.repeat(8) });
+    await workbench.flush();
     const before = process.env.OPENCLAW_STATE_DIR;
-    process.env.OPENCLAW_STATE_DIR = f.state;
+    process.env.OPENCLAW_STATE_DIR = state;
     t.after(() => {
       if (before === undefined) delete process.env.OPENCLAW_STATE_DIR;
       else process.env.OPENCLAW_STATE_DIR = before;
@@ -152,10 +231,17 @@ if (process.env.XMY_QR_ROUTING_SDK && process.env.XMY_QR_TENCENT_DIST) {
     const sdk = name => import(pathToFileURL(join(dirname(process.env.XMY_QR_ROUTING_SDK), name)));
     const stock = name => import(pathToFileURL(join(process.env.XMY_QR_TENCENT_DIST, 'src/messaging', name)));
     const { initializeGlobalHookRunner, resetGlobalHookRunner } = await sdk('hook-runtime.js');
+    const { getGlobalHookRunner } = await sdk('plugin-runtime.js');
+    const { StreamingMarkdownFilter } = await stock('markdown-filter.js');
+    const render = text => {
+      const filter = new StreamingMarkdownFilter();
+      return filter.feed(text) + filter.flush();
+    };
+    const f = fixture(render, { state, workbench });
     const { finalizeInboundContext } = await sdk('reply-dispatch-runtime.js');
     const { weixinMessageToMsgContext } = await stock('inbound.js');
     const { applyWeixinMessageSendingHook, emitWeixinMessageSent } = await stock('outbound-hooks.js');
-    const typedHooks = [['message_sending', f.hooks.sending], ['message_sent', f.hooks.sent]]
+    const typedHooks = [['llm_output', f.hooks.modelOutput], ['message_sending', f.hooks.sending], ['message_sent', f.hooks.sent]]
       .map(([hookName, handler]) => ({ pluginId: 'xmy-mask-native', hookName, handler }));
     initializeGlobalHookRunner({ hooks: [], plugins: [], typedHooks });
     t.after(() => resetGlobalHookRunner());
@@ -163,14 +249,22 @@ if (process.env.XMY_QR_ROUTING_SDK && process.env.XMY_QR_TENCENT_DIST) {
       create_time_ms: 1797100000123, item_list: [{ type: 1, text_item: { text: '你好' } }] }, 'one');
     await f.incoming('one', finalizeInboundContext(incoming));
     const send = { accountId: 'one', to: 'peer-one', runId: '7bb2583f-b2b1-4621-a63a-ed62a984d280' };
-    const { text, cancelled } = await applyWeixinMessageSendingHook({ ...send, text: '你好呀' });
+    const answer = '*你好呀*';
+    await getGlobalHookRunner().runLlmOutput({ runId: 'model-run', sessionId: 'session-one',
+      assistantTexts: ['内部过程', answer], usage: { input: 95, output: 20, cacheRead: 5, total: 120 } },
+      { agentId: 'mask', channel, sessionKey: key('one', 'peer-one'), accountId: 'one' });
+    const { text, cancelled } = await applyWeixinMessageSendingHook({ ...send, text: render(answer) });
     assert.equal(cancelled, false);
+    await workbench.flush();
     assert.equal(rows.length, 1);
     emitWeixinMessageSent({ ...send, content: text, success: true });
     await new Promise(resolve => setImmediate(resolve));
-    assert.deepEqual(rows, [
-      { id: 'provider-1', time: 1797100000123, content: '你好' },
-    ]);
+    await workbench.flush();
+    assert.deepEqual(rows.map(row => [row.role, row.content]), [['user', '你好'], ['assistant', '你好呀']]);
+    assert.equal(rows[0].message_time, 1797100000123);
+    assert.equal(rows[0].conversation_id, rows[1].conversation_id);
+    assert.equal(rows[0].usage, undefined);
+    assert.deepEqual(rows[1].usage, { input_tokens: 100, output_tokens: 20, total_tokens: 120 });
   });
 }
 

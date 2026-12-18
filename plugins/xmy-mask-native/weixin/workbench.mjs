@@ -15,6 +15,67 @@ const detached = owner => 'unlinked:' + digest(owner.sessionKey, owner.savedAt);
 const bytes = value => Buffer.byteLength(value, 'utf8');
 const labels = new Map([['[图片]', 'image'], ['[视频]', 'video'], ['[语音]', 'voice'], ['[文件]', 'file']]);
 
+// OpenClaw separates uncached input and cache reads/writes in normalized usage.
+function replyUsage(usage) {
+  if (!usage || usage.usageReport?.state === 'unavailable') return;
+  const { input, output, cacheRead = 0, cacheWrite = 0 } = usage;
+  const prompt = input + cacheRead + cacheWrite;
+  const total = usage.total ?? prompt + output;
+  if (![input, output, cacheRead, cacheWrite, prompt, total].every(n => Number.isSafeInteger(n) && n >= 0)) return;
+  return { input_tokens: prompt, output_tokens: output, total_tokens: total };
+}
+
+// Tencent normally shares its run ID with OpenClaw. With progress disabled
+// only the sender knows it. In both cases match the exact rendered reply.
+export function createWorkbenchReplies(workbench, renderWechatText) {
+  const pending = new Map();
+  const turnKey = (session, id) => id ? digest('turn', session, id) : session;
+  const receipt = (account, peer, id, content) => digest('sent', account, peer, id, content);
+  function keep(key, row) {
+    pending.delete(key);
+    if (pending.size >= 1024) pending.delete(pending.keys().next().value);
+    pending.set(key, row);
+  }
+  return {
+    begin(owner, sessionId, runId) {
+      keep(turnKey(owner.sessionKey, runId), { owner, sessionId });
+    },
+    capture(sessionKey, sessionId, runId, text, usage) {
+      const turn = pending.get(turnKey(sessionKey, runId)) ?? pending.get(sessionKey);
+      if (!turn || !runId || (sessionId && turn.sessionId !== sessionId) ||
+          (turn.reply && turn.reply.id !== runId)) return;
+      turn.reply = undefined;
+      if (!usage || typeof text !== 'string' || !text.trim() || text.trim() === 'NO_REPLY') return;
+      const rendered = Promise.resolve().then(() => renderWechatText(text)).then(value => digest(value)).catch(() => undefined);
+      turn.reply = { id: runId, rendered, usage, expires: Date.now() + 120_000 };
+    },
+    async sending(owner, runId, content, queued) {
+      const exact = turnKey(owner.sessionKey, runId);
+      const key = pending.has(exact) ? exact : owner.sessionKey;
+      const turn = pending.get(key);
+      const reply = turn?.reply;
+      if (!reply || !content || turn.owner.savedAt !== owner.savedAt || reply.expires <= Date.now()) return;
+      if (await reply.rendered !== digest(content) || pending.get(key)?.reply !== reply) return;
+      pending.delete(key);
+      // Queued sendText emits its own Tencent receipt without a run ID.
+      const id = receipt(owner.accountId, owner.fromUserId, queued ? undefined : runId, content);
+      if (pending.has(id)) pending.delete(id); // indistinguishable receipts
+      else keep(id, { owner: turn.owner, reply });
+    },
+    sent(event, context) {
+      const runId = event.runId ?? context.runId;
+      if ((context.conversationId && context.conversationId !== event.to) || (context.runId && context.runId !== runId)) return;
+      const id = receipt(context.accountId, event.to, runId, event.content);
+      const row = pending.get(id);
+      if (!row) return;
+      pending.delete(id);
+      if (event.success === true && row.reply.expires > Date.now()) {
+        workbench.assistantMessage(row.owner, { id: row.reply.id, content: event.content, usage: row.reply.usage });
+      }
+    },
+  };
+}
+
 // Only this turn's original input. Never include a quoted reply, model prompt,
 // local file path or the result of a tool that later handles the message.
 export function recordWechatInput(workbench, owner, source) {
@@ -184,7 +245,7 @@ export function openWorkbench({ stateDirectory, origin, token, now = Date.now, r
     if (active(row) && row.sender === senderId && row.saved === savedAt) retire(row, 'expired');
   }
 
-  function userMessage(owner, item) {
+  function message(owner, item, role, usage) {
     const row = find.get(owner.accountId);
     if (!active(row) || row.sender !== owner.fromUserId || row.saved !== owner.savedAt || !owner.sessionKey) return;
     const time = item.time ?? now();
@@ -194,10 +255,10 @@ export function openWorkbench({ stateDirectory, origin, token, now = Date.now, r
       warn('Mask workbench skipped protected, oversized or unavailable message content.');
       return;
     }
-    const id = digest(row.binding, item.id || randomUUID());
+    const id = role === 'user' ? digest(row.binding, item.id || randomUUID()) : digest(row.binding, role, item.id);
     const body = JSON.stringify({
       mobile: row.mobile, robot_id: robot(row.account), conversation_id: digest(row.binding, owner.sessionKey),
-      message_id: id, role: 'user', message_time: time, ...data,
+      message_id: id, role, message_time: time, ...data, ...(usage && { usage }),
     });
     if (bytes(body) > 128 * 1024) return warn('Mask workbench message exceeds the request size limit.');
     transaction(() => {
@@ -278,7 +339,12 @@ export function openWorkbench({ stateDirectory, origin, token, now = Date.now, r
     }
   }
   return {
-    bound, expired, userMessage, reconcile, storageKey, restoreSpaces,
+    bound, expired, reconcile, storageKey, restoreSpaces,
+    userMessage(owner, item) { message(owner, item, 'user'); },
+    assistantMessage(owner, item) {
+      const usage = replyUsage(item.usage);
+      if (usage && item.id) message(owner, item, 'assistant', usage);
+    },
     flush(signal) { return running ??= drain(signal).finally(() => { running = undefined; }); },
     close: () => db.close(),
   };
@@ -332,5 +398,6 @@ export function registerWorkbench(api, { stateDirectory, stockPackage, restore }
     storageKey(owner, legacy) { return services.get(key)?.storageKey(owner, legacy) ?? detached(owner); },
     expired(proof) { services.get(key)?.expired(proof); },
     userMessage(owner, item) { services.get(key)?.userMessage(owner, item); },
+    assistantMessage(owner, item) { services.get(key)?.assistantMessage(owner, item); },
   };
 }

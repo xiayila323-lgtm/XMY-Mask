@@ -9,7 +9,7 @@ import { createOfficeInbox } from '../office/inbox.mjs';
 import { nativeSessionWorkspace } from './managed-turn.mjs';
 import { createOfficialWechatOutput, readNativeProof, retiredAccount } from './official-output.mjs';
 import { guardText, logException, ownedAttachment, redactDiagnostic } from './output.mjs';
-import { recordWechatInput } from './workbench.mjs';
+import { createWorkbenchReplies, recordWechatInput } from './workbench.mjs';
 
 const channel = 'openclaw-weixin';
 const prefix = 'agent:mask:' + channel + ':';
@@ -61,6 +61,7 @@ function hasWorkspace(entry, workspace) {
 export function createOfficialWechatTurn({ stateDirectory, current, resolve, session, route, report, opc, workbench, pluginDir, vision, renderWechatText = text => text }) {
   const reminders = createOfficialWechatOutput({ stateDirectory, current, resolve, activeTurn: () => undefined, report });
   const approvedReplies = new Map();
+  const replies = workbench?.assistantMessage && createWorkbenchReplies(workbench, renderWechatText);
   const inbox = createOfficeInbox(stateDirectory, pluginDir, vision);
 
   const routeFor = (config, accountId, fromUserId) =>
@@ -292,7 +293,10 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
         inbox.remember(owner, sessionId, source);
         if (workbench && !event.isTailDispatch) {
           const { storageKey, ...routeOwner } = owner;
-          try { recordWechatInput(workbench, routeOwner, source); }
+          try {
+            replies?.begin(routeOwner, sessionId, event.runId);
+            recordWechatInput(workbench, routeOwner, source);
+          }
           catch { logException(report, 'workbench-message', 'Could not record WeChat input'); }
         }
       }
@@ -316,10 +320,23 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     }
   }
 
+  // Tencent 2.4.10 uses low-level dispatch, which can skip reply_payload_sending.
+  function modelOutput(event, context) {
+    if ((context.channel ?? context.messageProvider) !== channel || !context.sessionKey?.startsWith(prefix) ||
+        (context.trigger && context.trigger !== 'user') || (context.agentId && context.agentId !== 'mask')) return;
+    const failed = ['aborted', 'error', 'toolUse'].includes(event.lastAssistant?.stopReason);
+    replies?.capture(context.sessionKey, event.sessionId, event.runId,
+      failed ? undefined : event.assistantTexts?.at(-1), event.usage);
+  }
+
   function normalizeReplyMedia(event, context) {
     const sessionKey = event.sessionKey ?? context.sessionKey;
     if ((event.channel ?? context.channelId) !== channel || !sessionKey?.startsWith(prefix)) return;
     const payload = event.payload;
+    if (event.kind === 'final' && event.usageState?.usage) {
+      const text = payload.isReasoning || payload.isCommentary || payload.isError ? undefined : payload.text;
+      replies?.capture(sessionKey, event.usageState.sessionId, event.runId ?? context.runId, text, event.usageState.usage);
+    }
     const isFileUrl = value => typeof value === 'string' && value.startsWith('file://');
     if (![payload.mediaUrl, ...(payload.mediaUrls ?? [])].some(isFileUrl)) return;
     const localPath = value => isFileUrl(value) ? fileURLToPath(value) : value;
@@ -377,13 +394,16 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
       }), 'stock-native-send', secrets);
       // Queued replies use the core delivery hook before Tencent calls this again
       // without a session key. Carry only the exact, rendered reply to its paired peer.
-      if (preparedByCore && !directReply) {
+      const queued = preparedByCore && !directReply;
+      let rendered = event.content;
+      if (queued) {
         // OpenClaw sends one media item at a time and captions the first.
         // Tencent keeps that caption, but sendText filters Markdown.
         const body = safe.content ?? '';
+        rendered = media.length ? body : await renderWechatText(body);
         const parts = media.length
           ? media.map((path, index) => permitId(index === 0 ? body : '', [path]))
-          : [permitId(await renderWechatText(body), [])];
+          : [permitId(rendered, [])];
         const now = Date.now();
         for (const key of parts) {
           const existing = approvedReplies.get(key);
@@ -394,6 +414,10 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
           });
         }
       }
+      if (replies && (directReply || queued) && !safe.replaced) {
+        try { await replies.sending(identity, queued ? ctx.runId : event.metadata.runId, rendered, queued); }
+        catch { logException(report, 'workbench-message', 'Could not match WeChat reply'); }
+      }
       return safe.replaced ? { content: safe.content } : undefined;
     } catch (error) {
       logException(report, 'stock-native-send', error);
@@ -401,5 +425,12 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     }
   }
 
-  return { reply, restoreWorkspace, memoryOwner, officeTools, rememberResult, deliverOpcMedia, normalizeReplyMedia, sending, sent: reminders.sent };
+  function sent(event, context) {
+    reminders.sent(event, context);
+    if (context?.channelId !== channel) return;
+    try { replies?.sent(event, context); }
+    catch { logException(report, 'workbench-message', 'Could not record WeChat reply'); }
+  }
+
+  return { reply, restoreWorkspace, memoryOwner, officeTools, rememberResult, deliverOpcMedia, modelOutput, normalizeReplyMedia, sending, sent };
 }

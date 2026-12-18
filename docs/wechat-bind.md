@@ -8,7 +8,7 @@
 
 ## 工作台后端取码
 
-从 Mask 0.2.18 起，工作台后端从已验证的登录会话取出本人的手机号，确认本次消息已获授权保存，再发起请求。当前只回传用户发来的原文和可用的附件地址。不要信任页面自行填报的号码。下列域名为部署目标，启用前需在测试环境联调。
+从 Mask 0.2.18 起，工作台后端从已验证的登录会话取出本人的手机号，确认本次消息已获授权保存，再发起请求。0.2.25 起，保存范围包括用户原文、可用的附件地址，以及带有本轮模型用量的 Mask 微信回复正文。不要信任页面自行填报的号码。下列域名为部署目标，启用前需在测试环境联调。
 
 ```http
 POST /api/mask/wechat/bind HTTP/1.1
@@ -40,18 +40,44 @@ Accept: text/event-stream
 
 ### Mask 回调工作台
 
-两个请求都使用 HTTPS POST，携带 `Authorization: Bearer <工作台回调Token>` 和 `Content-Type: application/json; charset=utf-8`。遵循工作台《Mask 机器人回调接口对接文档》v1.0。
+两个请求都使用 HTTPS POST，携带 `Authorization: Bearer <工作台回调Token>` 和 `Content-Type: application/json; charset=utf-8`。沿用工作台《Mask 机器人回调接口对接文档》v1.0，机器人回复增加 `usage`。
 
 | 路径 | Mask 发送的字段 | 接收结果 |
 | --- | --- | --- |
 | `/api/mask/robot/bind` | `mobile`、`robot_id`、`status`、`event_id`、`event_time` | HTTP 200，`ok:true` 且 `applied:true` 才能启用本次绑定。重复事件沿用首次结果 |
-| `/api/mask/robot/message` | `mobile`、`robot_id`、`conversation_id`、`message_id`、`role` 固定为 `user`、`message_type`、`message_time`，文本有 `content`，媒体有 `media_url` | HTTP 200 且 `ok:true`，包括 `duplicate:true` |
+| `/api/mask/robot/message` | `mobile`、`robot_id`、`conversation_id`、`message_id`、`role`、`message_type`、`message_time`，文本有 `content`，媒体有 `media_url`，仅 `role=assistant` 带 `usage` | HTTP 200 且 `ok:true`，包括 `duplicate:true` |
 
 1. `robot_id` 使用腾讯本次确认的规范化机器人账号，超过 128 位时使用稳定摘要。一个手机号可关联多个机器人。按绑定事件和微信会话生成 `conversation_id`，换绑后更新。每条消息有独立编号，时间均为 Unix 毫秒整数。
-2. 新绑定状态为 `bound`。仅记录已匹配本人微信、授权时间和 Mask 私聊的用户消息。不采集 Mask 回复、数字人结果、机器人海报、引用的历史消息、系统提示或工具内容。工作台确认前，消息只在原机器人队列中等待。绑定返回 `applied:false`、账号不存在或归属冲突时，丢弃该次待发消息并停止收集。
+2. 新绑定状态为 `bound`。仅记录已匹配本人微信、授权时间和 Mask 私聊的消息。用户消息用 `role=user`。机器人回复用 `role=assistant`，与用户消息共享会话编号，各用独立消息编号。不另传数字人原始结果、机器人海报、引用的历史消息、系统提示或工具过程。工作台确认前，消息只在原机器人队列中等待。绑定返回 `applied:false`、账号不存在或归属冲突时，丢弃该次待发消息并停止收集。
 3. 支持 `text`、`image`、`voice`、`video`、`file`。媒体只传可提供给工作台的 HTTPS 地址，不上传文件本体。多附件按地址分别传，用户附言只随首条传。腾讯 2.4.10 入站附件通常只有本地解密路径。缺合规地址时跳过该附件，有用户文字说明时仍保存说明。跳过疑似验证码、凭证和超限内容。微信原文件交付不变。正文最多 65535 字节，媒体地址最多 2048 字节，请求最多 128 KiB。
 4. 原生服务每分钟核对绑定。已从腾讯账号索引及账号目录移除时发 `unbound`，检测到腾讯明确的授权失效信号或授权替换时发 `expired`。失效标志来自腾讯插件的进程内状态，重载后可能无法追溯。网络中断或二维码超时不会被当成已连接账号失效。先处理该机器人的待发消息，再发送终止事件。工作台已有历史保留。
 5. 独立的本地待发队列存放在 OpenClaw 状态目录下的 `xmy-workbench`，按目标地址隔离。仅服务账户应有访问权限。成功后清除队列正文，保留当前关联和去重摘要。网络异常或 5xx 按 1、3、10、30、60 秒间隔重试，编号、时间和内容不变。重试失败或 401 时告警，保留待发记录。修复配置后在该插件服务下次启动时续传。日志不记录手机号、正文和凭证。
+
+#### 机器人回复的用量
+
+以下为 `POST /api/mask/robot/message` 的回复示例，数字仅为示例。
+
+```json
+{
+  "mobile": "<本人已绑定手机号>",
+  "robot_id": "<机器人账号>",
+  "conversation_id": "<会话编号>",
+  "message_id": "<本次回复的唯一编号>",
+  "role": "assistant",
+  "message_type": "text",
+  "message_time": 1797100000123,
+  "content": "建议先去大理。",
+  "usage": {
+    "input_tokens": 1200,
+    "output_tokens": 350,
+    "total_tokens": 1550
+  }
+}
+```
+
+- 取 OpenClaw 本轮模型用量。输入包含普通输入、缓存读取和缓存写入，输出取模型报告值。优先使用实际总数，缺少总数时将输入和输出相加。多轮工具调用使用汇总值，不再叠加最后一次调用。未统计第三方数字人内部消耗。
+- 腾讯插件确认发送成功后，按当前授权、会话、实际发送正文和发送编号核对。每轮只回传一次。工作台按 `robot_id` 和 `message_id` 去重。腾讯发送成功不代表用户已读。
+- 未拿到有效用量、回复无法匹配、仅有附件无正文或发送失败时，跳过该条机器人回调，不估算用量。此回调不能单独作为所有推理消耗的计费流水。
 
 ### 同源网页接口
 
