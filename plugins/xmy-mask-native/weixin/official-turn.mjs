@@ -118,11 +118,7 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
   }
 
   // Mask writes the final answer. Only original files use the live WeChat delivery handle.
-  async function deliverOpcMedia(result, owner, context, assertCurrent, signal) {
-    const media = [
-      ...(result.mediaUrls ?? []).map(url => ({ url, image: true })),
-      ...(result.files ?? []),
-    ];
+  async function deliverOpcMedia(media, owner, context, assertCurrent, signal) {
     const mediaAvailable = media.length;
     if (!mediaAvailable) return {};
     const unavailable = { mediaAvailable, mediaSubmitted: 0, mediaNotice: '附件无法从当前会话提交。' };

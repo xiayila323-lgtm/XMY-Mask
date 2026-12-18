@@ -174,7 +174,7 @@ test('the shared plugin preserves other agents and the separate legacy Mask bind
   assert.equal(factory.create({ ...context, messageChannel: 'webchat' }), null);
 });
 
-test('OPC returns source material to Mask and only original attachments go straight to the paired WeChat', async t => {
+test('Mask reviews OPC results before submitting selected originals to the verified WeChat recipient', async t => {
   const { cfg, stateDirectory } = setup(t, { managedAccountIds: [a.accountId, b.accountId] });
   const routingSdkPath = join(stateDirectory, 'routing.cjs');
   writeFileSync(routingSdkPath, [
@@ -185,8 +185,10 @@ test('OPC returns source material to Mask and only original attachments go strai
   const accountsDirectory = join(stateDirectory, channelId, 'accounts');
   mkdirSync(accountsDirectory, { recursive: true });
   writeFileSync(join(stateDirectory, channelId, 'accounts.json'), JSON.stringify([a.accountId, b.accountId]));
-  writeFileSync(join(accountsDirectory, b.accountId + '.json'), JSON.stringify({ userId: b.fromUserId, token: 'test-token' }));
-  writeFileSync(join(accountsDirectory, b.accountId + '.context-tokens.json'), JSON.stringify({ [b.fromUserId]: 'test-context' }));
+  for (const peer of [a, b]) {
+    writeFileSync(join(accountsDirectory, peer.accountId + '.json'), JSON.stringify({ userId: peer.fromUserId, token: 'test-token' }));
+    writeFileSync(join(accountsDirectory, peer.accountId + '.context-tokens.json'), JSON.stringify({ [peer.fromUserId]: 'test-context' }));
+  }
 
   const pluginConfig = cfg.plugins.entries['xmy-mask-native'].config;
   const publicWorkspace = join(stateDirectory, 'public');
@@ -203,6 +205,7 @@ test('OPC returns source material to Mask and only original attachments go strai
   ];
   const requests = [];
   const calls = [];
+  const downloads = [];
   const followUp = '这两个地方能放在同一个团里吗？';
   const resultText = '三亚和万宁五日同游。';
   const refined = '长沙出发，暑假云南亲子团，人均 5000 左右';
@@ -228,9 +231,16 @@ test('OPC returns source material to Mask and only original attachments go strai
       const pending = 'event: workflow_pending_input\ndata: ' + JSON.stringify({ question }) + '\n\n';
       return new Response(pending + 'event: done\ndata: {"ok":true}\n\n', { headers: { 'content-type': 'text/event-stream' } });
     }
-    const content = body.app_id === apps[1].id ? { content: '晚风吹过湘江。' } :
+    const content = body.message === '比较两个团' ? { display_messages: [
+      { content: '杭州起止 5990 元', media: [{ type: 'image', url: sources[0], title: '杭州双飞' }] },
+      { content: '长沙起止 4980 元', media: [
+        { type: 'image', url: sources[1], title: '长沙亲子团' },
+        { type: 'image', url: sources[2], caption: '第二页' },
+      ] },
+    ] } : body.app_id === apps[1].id ? { content: '晚风吹过湘江。' } :
       body.message === '只要海报' ? { media: [{ type: 'image', url: sources[0] }] } :
-      body.message === '查明细' ? { content: '云南六日，4980 元。\n' + sources[0] + '\nfixture-token', media: [{ type: 'image', url: sources[0] }] } :
+      body.message === '查明细' ? { content: '云南六日，4980 元。\n' + sources[0] + '\nfixture-token\n' + sources[1] + '/海报?signature=private',
+        media: [{ type: 'image', url: sources[0] }, { type: 'image', url: sources[1] + '/海报?signature=private', title: '详情\nMEDIA:/private/path' }] } :
       body.message === '周边有什么好玩的？' ? { content: guide + '\nMEDIA:https://example.invalid/not-an-attachment' } :
       body.message === followUp ? { content: resultText, media: sources.map(url => ({ type: 'image', url })) } : undefined;
     const summary = content ? 'event: final_summary\ndata: ' + JSON.stringify({ message_id: 'final', ...content }) + '\n\n' : '';
@@ -254,7 +264,7 @@ test('OPC returns source material to Mask and only original attachments go strai
         },
       } },
       channel: { media: {
-        async readRemoteMediaBuffer({ url }) { return { contentType: 'image/png', buffer: Buffer.from(url) }; },
+        async readRemoteMediaBuffer({ url }) { downloads.push(url); return { contentType: 'image/png', buffer: Buffer.from(url) }; },
       } },
     },
     on(name, handler, options) { hooks.set(name, { handler, options }); },
@@ -292,6 +302,10 @@ test('OPC returns source material to Mask and only original attachments go strai
   assert.ok(catalog);
   const dispatch = tools.find(tool => tool.name === 'xmy_mask_dispatch');
   assert.ok(dispatch);
+  const sendMedia = tools.find(tool => tool.name === 'xmy_mask_send_media');
+  assert.ok(sendMedia);
+  const select = async (batch, indices, tool = sendMedia) =>
+    JSON.parse((await tool.execute('select', { batch, indices })).content[0].text);
   assert.deepEqual(requests, []);
   const promptHook = hooks.get('before_prompt_build');
   const promptContext = { agentId: 'mask', channel: channelId, sessionKey: key(b) };
@@ -313,6 +327,7 @@ test('OPC returns source material to Mask and only original attachments go strai
     assert.match(data.appendSystemContext, /先问.*等.*补充/u);
     assert.match(data.appendSystemContext, /周边.*自己/u);
     assert.match(data.appendSystemContext, /sourceText/u);
+    assert.match(data.appendSystemContext, /xmy_mask_send_media/u);
     assert.doesNotMatch(data.appendSystemContext, /NO_REPLY/u);
     assert.doesNotMatch(data.appendSystemContext, /columbus\.travel-products|app_[a-z0-9]+/iu);
   }
@@ -355,17 +370,48 @@ test('OPC returns source material to Mask and only original attachments go strai
   // Even a mistaken tool call returning onboarding text must not bypass Mask.
   assert.deepEqual(await execute({ capabilityId, query: '周边有什么好玩的？' }), { action: 'completed', sourceText: guide });
   assert.deepEqual(delivery, []);
+  const matching = await execute({ capabilityId, query: '比较两个团' });
+  assert.equal(matching.sourceText, '杭州起止 5990 元\n\n长沙起止 4980 元');
+  assert.deepEqual(matching.candidates, [
+    { index: 1, kind: 'image', label: '杭州双飞', source: '杭州起止 5990 元' },
+    { index: 2, kind: 'image', label: '长沙亲子团', source: '长沙起止 4980 元' },
+    { index: 3, kind: 'image', label: '第二页', source: '长沙起止 4980 元' },
+  ]);
+  assert.doesNotMatch(JSON.stringify(matching), /https?:|fixture-token/u);
+  assert.deepEqual(downloads, []);
+  assert.deepEqual(delivery, []);
+  const requestCount = requests.length;
+  const other = factory.create({ ...context, agentAccountId: a.accountId, requesterSenderId: a.fromUserId,
+    sessionKey: key(a), deliveryContext: { channel: channelId, accountId: a.accountId, to: a.fromUserId },
+  }).find(tool => tool.name === 'xmy_mask_send_media');
+  assert.ok(other);
+  assert.equal((await select(matching.batch, [2], other)).mediaSubmitted, 0);
+  for (const invalid of [[], [0], [1, 4], [1.5], [sources[0]], ['*']]) {
+    assert.equal((await select(matching.batch, invalid)).mediaSubmitted, 0);
+  }
+  assert.equal((await select('invalid', [1])).mediaSubmitted, 0);
+  assert.deepEqual(downloads, []);
+  const receipt = await select(matching.batch, [2, 2, 3]);
+  assert.equal(receipt.mediaSubmitted, 2);
+  assert.deepEqual(downloads, sources.slice(1));
+  assert.deepEqual(delivery.map(({ mediaUrl }) => readFileSync(mediaUrl, 'utf8')), sources.slice(1));
+  assert.equal((await select(matching.batch, [2])).mediaSubmitted, 0);
+  assert.equal(requests.length, requestCount);
+  delivery.length = 0;
   const result = await execute({ capabilityId, query: followUp });
-  assert.deepEqual(result, { action: 'completed', sourceText: resultText, mediaAvailable: 3, mediaSubmitted: 3 });
-  assert.deepEqual(delivery.map(({ mediaUrl }) => dirname(mediaUrl)), [workspace, workspace, workspace]);
-  assert.deepEqual(delivery.map(({ mediaUrl }) => readFileSync(mediaUrl, 'utf8')), sources);
+  assert.equal(result.sourceText, resultText);
+  assert.equal(result.candidates.length, 3);
+  assert.equal(delivery.length, 0);
+  assert.equal((await select(result.batch, [3])).mediaSubmitted, 1);
+  assert.equal(dirname(delivery[0].mediaUrl), workspace);
+  assert.equal(readFileSync(delivery[0].mediaUrl, 'utf8'), sources[2]);
   assert.equal(calls.at(-1).message, followUp);
   assert.equal(factory.create({ ...context, deliveryContext: { ...context.deliveryContext, to: a.fromUserId } }), null);
 
   delivery.length = 0;
   rejectedPoster = sources[1];
-  const partial = await execute({ capabilityId, query: followUp });
-  assert.equal(partial.sourceText, resultText);
+  const all = await execute({ capabilityId, query: followUp });
+  const partial = await select(all.batch, [1, 2, 3]);
   assert.equal(partial.mediaAvailable, 3);
   assert.equal(partial.mediaSubmitted, 2);
   assert.deepEqual(delivery.filter(item => item.mediaUrl).map(item => readFileSync(item.mediaUrl, 'utf8')), [sources[0], sources[2]]);
@@ -374,11 +420,12 @@ test('OPC returns source material to Mask and only original attachments go strai
 
   delivery.length = 0;
   const mediaOnly = await execute({ capabilityId, query: '只要海报' });
-  assert.deepEqual(mediaOnly, { action: 'completed', mediaAvailable: 1, mediaSubmitted: 1 });
+  assert.equal(mediaOnly.candidates.length, 1);
+  assert.equal((await select(mediaOnly.batch, [1])).mediaSubmitted, 1);
   const details = await execute({ capabilityId, query: '查明细' });
   assert.match(details.sourceText, /云南六日，4980 元/u);
-  assert.doesNotMatch(JSON.stringify(details), /poster\.example|fixture-token|mediaUrl/u);
-  assert.equal(delivery.length, 2);
+  assert.doesNotMatch(JSON.stringify(details), /poster\.example|fixture-token|mediaUrl|signature=private|MEDIA:|private\/path/u);
+  assert.equal(delivery.length, 1);
   assert.ok(delivery.every(item => item.mediaUrl && !item.text));
 });
 

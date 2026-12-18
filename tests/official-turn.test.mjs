@@ -74,7 +74,8 @@ function fixture(renderWechatText, {
       } },
     };
     const owner = hooks.memoryOwner(context);
-    return hooks.deliverOpcMedia(result, owner, { ...context, ...overrides }, () => {
+    const media = [...(result.mediaUrls ?? []).map(url => ({ url, image: true })), ...(result.files ?? [])];
+    return hooks.deliverOpcMedia(media, owner, { ...context, ...overrides }, () => {
       assert.equal(hooks.memoryOwner(context)?.sessionKey, context.sessionKey);
     });
   };

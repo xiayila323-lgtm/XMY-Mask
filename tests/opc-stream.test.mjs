@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import { readOpcResult } from '../plugins/xmy-mask-native/columbus.mjs';
+import { createOpcClient } from '../plugins/xmy-mask-native/opc.mjs';
 
 const image = { type: 'image', url: 'https://cdn.example.invalid/photo.png' };
 const doc = { type: 'file', name: '介绍.pptx', url: 'https://cdn.example.invalid/intro.pptx' };
@@ -8,6 +10,130 @@ const final = { message_id: 'one', role: 'assistant', status: 'completed', final
 const done = ['done', { ok: true }];
 const parse = (...events) => readOpcResult(new Response(events.map(([name, data]) =>
   `event: ${name}\ndata: ${JSON.stringify(data)}`).join('\n\n')).body);
+
+function streamingClient(t, { waitForHeaders = false } = {}) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = [];
+  const server = { origin: 'https://opc.example.invalid', companyId: 'company' };
+  const client = createOpcClient(server, () => 'fixture', async (url, { signal, headers }) => {
+    if (url.endsWith('/apps')) return Response.json([{ id: 'app', is_virtual_human: true, name: 'app' }]);
+    const request = { signal, fresh: headers['X-OPC-Fresh-Context'] };
+    requests.push(request);
+    if (waitForHeaders) return new Promise((_, reject) => {
+      request.fail = reject;
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+    const body = new ReadableStream({
+      start(controller) {
+        request.emit = block => controller.enqueue(new TextEncoder().encode(block + '\n\n'));
+        request.fail = error => controller.error(error);
+      },
+      cancel() { request.cancelled = true; },
+    });
+    return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+  });
+  const call = signal => client.dispatch('opc/app', '需求', crypto.randomUUID(), { sessionKey: 'wx', signal });
+  return { call, requests };
+}
+
+test('OPC keeps a single stream beyond two minutes while workflow and agent events arrive', async t => {
+  const { call, requests } = streamingClient(t);
+  for (const event of ['workflow_route', 'workflow_step_chunk', 'chunk']) {
+    const result = call();
+    await setImmediate();
+    const request = requests.at(-1);
+    t.mock.timers.tick(180_000);
+    request.emit(`event: ${event}\ndata: {"delta":"生成中"}`);
+    await setImmediate();
+    t.mock.timers.tick(180_000);
+    assert.equal(request.signal.aborted, false);
+    request.emit('event: done\ndata: {"ok":true,"answer":"完成"}');
+    assert.deepEqual(await result, { action: 'completed', reply: '完成' });
+  }
+  t.mock.timers.tick(8 * 60_000);
+  assert.deepEqual(requests.map(r => r.signal.aborted), [false, false, false]);
+});
+
+test('OPC bounds connection and empty streams without replaying either POST', async t => {
+  for (const phase of ['connect', 'idle']) {
+    const { call, requests } = streamingClient(t, { waitForHeaders: phase === 'connect' });
+    const result = call();
+    await setImmediate();
+    t.mock.timers.tick(299_999);
+    assert.equal(requests[0].signal.aborted, false);
+    t.mock.timers.tick(1);
+    assert.deepEqual(await result, { action: 'timeout', timeoutPhase: phase });
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].signal.aborted, true);
+    if (phase === 'idle') assert.equal(requests[0].cancelled, true);
+    t.mock.timers.reset();
+  }
+});
+
+test('OPC identifies native fetch timeouts before the local timer fires', async t => {
+  for (const [phase, code] of [['connect', 'UND_ERR_HEADERS_TIMEOUT'], ['idle', 'UND_ERR_BODY_TIMEOUT']]) {
+    const { call, requests } = streamingClient(t, { waitForHeaders: phase === 'connect' });
+    const result = call();
+    await setImmediate();
+    requests[0].fail(new TypeError('fetch failed', { cause: { code } }));
+    assert.deepEqual(await result, { action: 'timeout', timeoutPhase: phase });
+    assert.equal(requests.length, 1);
+    t.mock.timers.reset();
+  }
+});
+
+test('OPC heartbeats cannot keep a stalled job alive or expose unfinished output', async t => {
+  const { call, requests } = streamingClient(t);
+  const result = call();
+  await setImmediate();
+  t.mock.timers.tick(90_000);
+  requests[0].emit('event: chunk\ndata: {"delta":"未完成"}');
+  await setImmediate();
+  t.mock.timers.tick(240_000);
+  requests[0].emit(': keepalive\n\nevent: ping\ndata: {}');
+  await setImmediate();
+  t.mock.timers.tick(60_000);
+  assert.deepEqual(await result, { action: 'timeout', timeoutPhase: 'idle' });
+  assert.equal(requests[0].cancelled, true);
+  assert.equal(requests.length, 1);
+});
+
+test('OPC stops an endless event stream at the absolute limit', async t => {
+  const { call, requests } = streamingClient(t);
+  const result = call();
+  await setImmediate();
+  for (let i = 1; i < 8; i++) {
+    t.mock.timers.tick(60_000);
+    requests[0].emit('event: chunk\ndata: {"delta":"继续"}');
+    await setImmediate();
+  }
+  t.mock.timers.tick(60_000);
+  assert.deepEqual(await result, { action: 'timeout', timeoutPhase: 'total' });
+  assert.equal(requests[0].cancelled, true);
+  assert.equal(requests.length, 1);
+});
+
+test('cancelling queued or streaming OPC work preserves the same-app lock and caller abort reason', async t => {
+  const { call, requests } = streamingClient(t);
+  const active = new AbortController(), queued = new AbortController();
+  const first = call(active.signal);
+  await setImmediate();
+  const second = call(queued.signal);
+  await setImmediate();
+  queued.abort(new Error('skip queued'));
+  await assert.rejects(second, queued.signal.reason);
+  const third = call();
+  await setImmediate();
+  assert.equal(requests.length, 1);
+  active.abort(new Error('stop active'));
+  await assert.rejects(first, active.signal.reason);
+  await setImmediate();
+  assert.equal(requests[0].cancelled, true);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].fresh, 'true');
+  requests[1].emit('event: done\ndata: {"ok":true,"answer":"完成"}');
+  assert.deepEqual(await third, { action: 'completed', reply: '完成' });
+});
 
 test('OPC agent text uses the completed response without echoing the streamed fragments', async () => {
   const chunks = [['chunk', { delta: '周末' }], ['chunk', { content: '看湘江' }]];

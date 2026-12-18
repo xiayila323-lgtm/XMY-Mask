@@ -17,7 +17,7 @@
     }
   },
   "session": {"dmScope": "per-account-channel-peer"},
-  "tools": {"alsoAllow": ["xmy_mask_capabilities", "xmy_mask_dispatch"]},
+  "tools": {"alsoAllow": ["xmy_mask_capabilities", "xmy_mask_dispatch", "xmy_mask_send_media"]},
   "plugins": {
     "load": {"paths": []},
     "entries": {

@@ -55,6 +55,10 @@ function sseEvent(block) {
     if (line.startsWith('event:')) name = line.slice(6).trim();
     if (line.startsWith('data:')) lines.push(line.slice(5).replace(/^ /u, ''));
   }
+  if (name === 'workflow_route' || name === 'workflow_step_chunk') {
+    if (lines.some(line => line.trim())) return { name };
+    return;
+  }
   if (!finalEvents.has(name)) return;
   const data = JSON.parse(lines.join('\n'));
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Invalid OPC event');
@@ -78,6 +82,12 @@ function attachment(item) {
   return { url: url.href, name, mime };
 }
 
+function associate(entry, source) {
+  if (!source) return;
+  if (entry.source && entry.source !== source) entry.ambiguous = true;
+  else entry.source = source;
+}
+
 // OPC may encode the visible content/media groups as a JSON string inside a message.
 // Read only presentation fields, never node state, customer records or model metadata.
 function finalContent(data, media = new Map()) {
@@ -96,15 +106,32 @@ function finalContent(data, media = new Map()) {
       return;
     }
     if (value.data_only || (value.role && value.role !== 'assistant')) return;
+    const attached = [];
     for (const item of [value, value.media, value.attachments].flat()) {
-      const file = !item?.data_only && attachment(item);
-      if (file) media.set(file.url ?? file, file);
+      const file = !item?.data_only && (!item?.role || item.role === 'assistant') && attachment(item);
+      if (!file) continue;
+      const url = file.url ?? file;
+      const entry = media.get(url) ?? { file };
+      const label = [item.product_name, item.title, item.caption, item.alt, value.product_name, value.title,
+        item.name, item.file_name, item.filename]
+        .find(field => typeof field === 'string' && field.trim());
+      if (label && label !== file.name) entry.label ??= label;
+      media.set(url, entry);
+      attached.push(entry);
     }
     const count = sections.length;
     // A separate group can carry files even when display_messages already provided the text.
     for (const group of [value.display_messages, value.content_media, value.contentMedia, value.messages,
       value.content ?? value.text ?? value.answer ?? value.message]) {
       visit(group, depth + 1, includeText && sections.length === count);
+    }
+    // Preserve a nested display group's actual caption. An array's position
+    // alone says nothing about which product an image belongs to.
+    if (depth && attached.length) {
+      const caption = includeText ? (sections.length === count + 1 && sections[count]) : value.content ?? value.text;
+      if (typeof caption === 'string' && caption.trim()) {
+        for (const entry of attached) associate(entry, caption);
+      }
     }
   }
   visit(data);
@@ -115,13 +142,24 @@ function collectAttachments({ media, attachments }, target) {
   if (media || attachments) finalContent({ media, attachments }, target);
 }
 
+function updateSnapshot(message, data) {
+  const { content, media } = finalContent(data);
+  // Preserve split fragments, but don't relabel a replaced product's old images.
+  if (content && message.content && !content.startsWith(message.content)) message.media.clear();
+  for (const [url, item] of media) message.media.set(url, item);
+  if (content && content !== message.content) {
+    message.content = content;
+    message.deltas = '';
+  }
+}
+
 function mergedText({ content, deltas }) {
   if (deltas.startsWith(content)) return deltas;
   if (content.startsWith(deltas) || content.endsWith(deltas)) return content;
   return content + deltas;
 }
 
-export async function readOpcResult(body) {
+export async function readOpcResult(body, { signal, onProgress } = {}) {
   const messages = new Map();
   const workflowFinals = new Map();
   const hiddenMessages = new Set();
@@ -138,6 +176,8 @@ export async function readOpcResult(body) {
     const { name, data } = event;
     if (name === 'error') { failed = true; return; }
     if (name === 'done') { done = data; return; }
+    onProgress?.();
+    if (!data) return;
     const id = data.message_id;
     if (name === 'workflow_step') workflow = true;
     if (data.data_only === true) {
@@ -161,8 +201,7 @@ export async function readOpcResult(body) {
     if (name === 'workflow_step') {
       if (data.final_output === true && data.role === 'assistant' && data.status === 'completed') {
         const result = workflowFinals.get(id) ?? { content: '', media: new Map() };
-        const { content } = finalContent(data, result.media);
-        if (content) result.content = content;
+        updateSnapshot(result, data);
         workflowFinals.set(id, result);
       }
       return;
@@ -174,19 +213,14 @@ export async function readOpcResult(body) {
       if (typeof data.delta === 'string') message.deltas += data.delta;
       collectAttachments(data, message.media);
     } else {
-      const { content } = finalContent(data, message.media);
-      if (content.trim() && content !== message.content) {
-        // An updated summary is the snapshot of deltas already received for this message.
-        message.content = content;
-        message.deltas = '';
-      }
+      updateSnapshot(message, data);
     }
     messages.set(id, message);
   }
 
   let pending = '';
   let length = 0;
-  for await (const chunk of body.pipeThrough(new TextDecoderStream())) {
+  for await (const chunk of body.pipeThrough(new TextDecoderStream(), { signal })) {
     length += chunk.length;
     if (length > maxStreamChars) throw new Error('OPC stream exceeds the size limit');
     pending += chunk;
@@ -209,13 +243,26 @@ export async function readOpcResult(body) {
   const media = new Map();
   function append({ content, media: items }) {
     if (content.trim()) sections.push(content);
-    for (const [url, file] of items) media.set(url, file);
+    for (const [url, entry] of items) {
+      entry.source ??= content;
+      const previous = media.get(url);
+      if (previous?.ambiguous) entry.ambiguous = true;
+      associate(entry, previous?.source);
+      media.set(url, entry);
+    }
   }
   for (const [id, message] of messages) {
     const step = workflowFinals.get(id);
     const result = finalContent(mergedText(message), message.media);
     if (step) {
       result.content ||= step.content;
+      for (const [url, item] of result.media) {
+        const prior = step.media.get(url);
+        if (prior) {
+          item.label ??= prior.label;
+          item.source ??= prior.source;
+        }
+      }
       result.media = new Map([...step.media, ...result.media]);
     }
     append(result);
@@ -238,8 +285,15 @@ export async function readOpcResult(body) {
   }
   const mediaUrls = [];
   const files = [];
-  for (const item of media.values()) (typeof item === 'string' ? mediaUrls : files).push(item);
   const reply = sections.join('\n\n');
+  const mediaHints = new Map();
+  for (const [url, { file, label, source, ambiguous }] of media) {
+    if (ambiguous) continue;
+    (typeof file === 'string' ? mediaUrls : files).push(file);
+    const group = source && source !== reply && reply.includes(source) ? source : undefined;
+    if (label || group) mediaHints.set(url, { ...(label && { label }), ...(group && { source: group }) });
+  }
   const action = done.finished ? 'cancelled' : questions.size ? 'needs_input' : (reply || media.size) ? 'completed' : 'empty';
-  return { action, ...(reply && { reply }), ...(mediaUrls.length && { mediaUrls }), ...(files.length && { files }) };
+  return { action, ...(reply && { reply }), ...(mediaUrls.length && { mediaUrls }), ...(files.length && { files }),
+    ...(mediaHints.size && { mediaHints }) };
 }

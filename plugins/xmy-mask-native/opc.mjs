@@ -2,6 +2,9 @@ import { readOpcResult } from './columbus.mjs';
 
 const demoOrigin = 'https://testserver-opc.xmy.club';
 const prefix = 'opc/'; // A slash cannot occur in a company JSON capability ID.
+const idleMs = 5 * 60_000;
+const totalMs = 8 * 60_000;
+const networkTimeouts = new Set(['ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
 export const isOpcCapability = id => typeof id === 'string' && id.startsWith(prefix);
 
 export const opcNotices = {
@@ -51,6 +54,18 @@ function capabilities(data) {
     });
   }
   return [...entries.values()];
+}
+
+// A cancelled caller can leave a shared directory lookup or queue immediately.
+// The underlying work still owns its place until it actually settles.
+async function waitFor(task, signal) {
+  if (!signal) return task;
+  const cancelled = Promise.withResolvers();
+  const cancel = () => cancelled.reject(signal.reason);
+  if (signal.aborted) cancel();
+  else signal.addEventListener('abort', cancel, { once: true });
+  try { return await Promise.race([cancelled.promise, task]); }
+  finally { signal.removeEventListener('abort', cancel); }
 }
 
 // One client per plugin registration. The directory contains public metadata
@@ -126,8 +141,13 @@ export function createOpcClient({ origin, companyId }, readToken, fetchImpl = (.
   // OPC test workflows retain follow-ups per company and application. Start
   // fresh when switching WeChat owners, keeping consecutive follow-ups intact.
   const owners = new Map(), running = new Map();
-  async function dispatch(id, query, requestId, context) {
+  function dispatch(id, query, requestId, context) {
+    return waitFor(enqueue(id, query, requestId, context), context.signal);
+  }
+  async function enqueue(id, query, requestId, context) {
+    context.signal?.throwIfAborted();
     const catalog = await list();
+    context.signal?.throwIfAborted();
     if (catalog.status !== 'ok') return { action: catalog.status };
     if (!catalog.capabilities.some(app => app.id === id)) return { action: 'denied' };
     // Two callers must not write the same test account's conversation concurrently.
@@ -142,31 +162,53 @@ export function createOpcClient({ origin, companyId }, readToken, fetchImpl = (.
   async function run(id, query, requestId, { signal, sessionKey, assertCurrent }) {
     signal?.throwIfAborted();
     assertCurrent?.();
-    const timeout = AbortSignal.timeout(120_000);
+    const timeout = new AbortController();
+    const stop = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
+    let timeoutPhase = 'connect', idle;
+    function onProgress() {
+      clearTimeout(idle);
+      idle = setTimeout(() => timeout.abort(), idleMs).unref();
+    }
+    const total = setTimeout(() => {
+      if (timeout.signal.aborted) return;
+      timeoutPhase = 'total';
+      timeout.abort();
+    }, totalMs).unref();
+    onProgress();
     const fresh = owners.get(id) !== sessionKey;
     owners.delete(id);
     try {
-      const { status, response } = await request('chat/stream', {
-        method: 'POST', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      const { status, response } = await waitFor(request('chat/stream', {
+        method: 'POST', signal: stop,
         headers: {
           'X-OPC-Client-Request-ID': requestId,
           'Content-Type': 'application/json', Accept: 'text/event-stream',
           ...(fresh ? { 'X-OPC-Fresh-Context': 'true' } : {}),
         },
         body: JSON.stringify({ app_id: id.slice(prefix.length), message: query }),
-      }, assertCurrent);
+      }, assertCurrent), stop);
+      stop.throwIfAborted();
       if (!response) return { action: status };
       if (!response.body || !/^text\/event-stream(?:\s*;|$)/iu.test(response.headers.get('content-type') ?? '')) {
-        await response.body?.cancel();
+        await waitFor(response.body?.cancel(), stop);
         return { action: 'unavailable' };
       }
-      const result = await readOpcResult(response.body);
+      timeoutPhase = 'idle';
+      onProgress();
+      const result = await readOpcResult(response.body, { signal: stop, onProgress });
+      stop.throwIfAborted();
       assertCurrent?.();
       if (result.action === 'completed' || result.action === 'needs_input') owners.set(id, sessionKey);
       return result;
     } catch (error) {
-      if (signal?.aborted) throw error;
-      return { action: timeout.aborted || error?.name === 'TimeoutError' ? 'timeout' : 'unavailable' };
+      signal?.throwIfAborted();
+      if (timeout.signal.aborted || error?.name === 'TimeoutError' || networkTimeouts.has(error?.cause?.code ?? error?.code)) {
+        return { action: 'timeout', timeoutPhase };
+      }
+      return { action: 'unavailable' };
+    } finally {
+      clearTimeout(idle);
+      clearTimeout(total);
     }
   }
   return { list, dispatch, currentToken };

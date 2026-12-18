@@ -120,6 +120,7 @@ test('authorized Columbus dispatch sends the original text and merges only final
   const original = '  ' + prompt + '\n';
   assert.deepEqual(await client.dispatch(capabilityId, original, 'turn-1'), {
     action: 'completed', reply: content + '\n\n儿童价格以库存为准。', mediaUrls: [poster],
+    mediaHints: new Map([[poster, { source: content }]]),
   });
   assert.equal(calls.length, 2);
   const [catalog, chat] = calls;
@@ -131,6 +132,48 @@ test('authorized Columbus dispatch sends the original text and merges only final
   assert.equal(chat.headers.get('x-opc-company-id'), columbus.companyId);
   assert.equal(chat.headers.get('authorization'), 'Bearer opc-fixture');
   assert.deepEqual(chat.body, { app_id: tours.id, message: original });
+});
+
+test('OPC keeps poster associations across grouped snapshots and never pairs flat images by order', async () => {
+  const other = 'https://cdn.example.invalid/second.png';
+  const unrelated = 'https://cdn.example.invalid/unknown.png';
+  const image = url => ({ type: 'image', url });
+  const first = '长沙出发，亲子团 4980 元';
+  const second = '杭州出发，双飞 5990 元';
+  const { client } = company([stream([
+    ['workflow_step', { final_output: true, status: 'completed', role: 'assistant', message_id: 'final',
+      content: JSON.stringify([{ text: first, media: [{ ...image(poster), title: '云南亲子' }] }]) }],
+    ['final_summary', { message_id: 'final', display_messages: [{ content: first }, { content: second }],
+      content_media: [{ content: second, media: [image(other)] }, { content: first, media: [image(poster)] },
+        { data_only: true, content: '后台数据', media: [image('https://cdn.example.invalid/hidden')] }],
+      media: [image(unrelated)] }],
+    ['done', { ok: true, media: [image(poster)] }],
+  ])]);
+  const result = await client.dispatch(capabilityId, prompt, 'grouped');
+  assert.equal(result.reply, first + '\n\n' + second);
+  assert.deepEqual(result.mediaUrls, [poster, unrelated, other]);
+  assert.deepEqual(result.mediaHints.get(poster), { label: '云南亲子', source: first });
+  assert.deepEqual(result.mediaHints.get(other), { source: second });
+  assert.equal(result.mediaHints.has(unrelated), false);
+});
+
+test('an updated summary cannot relabel a previous product or a shared image', async () => {
+  const changed = 'https://cdn.example.invalid/changed.jpg';
+  const shared = 'https://cdn.example.invalid/shared.jpg';
+  const image = url => ({ type: 'image', url });
+  const { client } = company([stream([
+    ['final_summary', { message_id: 'route', content: '长沙团', media: [image(poster)] }],
+    ['final_summary', { message_id: 'route', content: '杭州团', media: [image(changed)] }],
+    ['final_summary', { message_id: 'more', display_messages: [
+      { content: '昆明团', media: [{ ...image(shared), title: '昆明' }] },
+      { content: '丽江团', media: [image(shared)] },
+    ] }],
+    ['done', { ok: true }],
+  ])]);
+  const result = await client.dispatch(capabilityId, prompt, 'replacement');
+  assert.equal(result.reply, '杭州团\n\n昆明团\n\n丽江团');
+  assert.deepEqual(result.mediaUrls, [changed]);
+  assert.deepEqual(result.mediaHints.get(changed), { source: '杭州团' });
 });
 
 test('Columbus uses the completed marked workflow output when the stream omits a final summary', async () => {
