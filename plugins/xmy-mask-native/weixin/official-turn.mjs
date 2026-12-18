@@ -7,7 +7,7 @@ import { trustedDelivery } from '../personal-data.mjs';
 import { createOfficeTool } from '../office/tool.mjs';
 import { createOfficeInbox } from '../office/inbox.mjs';
 import { nativeSessionWorkspace } from './managed-turn.mjs';
-import { createOfficialWechatOutput, readNativeProof } from './official-output.mjs';
+import { createOfficialWechatOutput, readNativeProof, retiredAccount } from './official-output.mjs';
 import { guardText, logException, ownedAttachment, redactDiagnostic } from './output.mjs';
 import { recordWechatInput } from './workbench.mjs';
 
@@ -66,7 +66,18 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
         (sessionKey && target.sessionKey !== sessionKey)) {
       throw new Error('WeChat identity does not own the native Mask session');
     }
-    return { channelId: channel, accountId, fromUserId: proof.fromUserId, sessionKey: target.sessionKey, savedAt: proof.savedAt };
+    const owner = { channelId: channel, accountId, fromUserId: proof.fromUserId, sessionKey: target.sessionKey, savedAt: proof.savedAt };
+    owner.storageKey = workbench?.storageKey?.(owner, unlinked => {
+      const prior = retiredAccount(stateDirectory, owner, unlinked);
+      if (!prior) return;
+      try {
+        const old = routeFor(config, prior, owner.fromUserId);
+        if (old.agentId !== 'mask' || !old.sessionKey?.startsWith(prefix + prior + ':direct:')) return;
+        nativeSessionWorkspace(config, stateDirectory, old.sessionKey);
+        return old.sessionKey;
+      } catch { /* An absent or unsafe old workspace is never claimed. */ }
+    }) ?? owner.sessionKey;
+    return owner;
   }
 
   function sessionEntry(sessionKey) {
@@ -78,7 +89,7 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     async function workspace(writing = true) {
       const entry = await sessionEntry(owner.sessionKey);
       assertCurrent();
-      const root = nativeSessionWorkspace(current(context), stateDirectory, owner.sessionKey);
+      const root = nativeSessionWorkspace(current(context), stateDirectory, owner.storageKey);
       sessionId ??= entry?.sessionId;
       if (!sessionId || entry?.sessionId !== sessionId || !hasWorkspace(entry, root) ||
           (writing && (entry.permissionMode === 'read-only' || !trustedDelivery(owner, context)))) {
@@ -139,7 +150,7 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
         if (!extension) throw new Error('OPC media is empty or invalid');
         check();
         phase = 'save';
-        const workspace = nativeSessionWorkspace(current(context), stateDirectory, owner.sessionKey);
+        const workspace = nativeSessionWorkspace(current(context), stateDirectory, owner.storageKey);
         const path = join(workspace, 'opc-' + randomUUID() + extension);
         await writeFile(path, buffer, { flag: 'wx', mode: 0o600 });
         return path;
@@ -151,7 +162,7 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
 
     try {
       check();
-      const workspace = nativeSessionWorkspace(current(context), stateDirectory, owner.sessionKey);
+      const workspace = nativeSessionWorkspace(current(context), stateDirectory, owner.storageKey);
       if (!hasWorkspace(await sessionEntry(owner.sessionKey), workspace)) return unavailable;
       check();
       let unreadable = 0;
@@ -196,6 +207,37 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     }
   }
 
+  async function attachWorkspace(owner, config) {
+    const { sessionKey, storageKey } = owner;
+    const entry = await sessionEntry(sessionKey);
+    if (!entry?.sessionId) throw new Error('Missing native WeChat session');
+    const workspace = nativeSessionWorkspace(config, stateDirectory, storageKey, true);
+    if (!hasWorkspace(entry, workspace)) {
+      const updated = await session.prepareSessionEntryPatch({
+        agentId: 'mask', sessionKey, preserveActivity: true, requireWriteSuccess: true,
+        prepare(live) {
+          const fresh = pairedIdentity(owner.accountId, owner.fromUserId, sessionKey, config);
+          if (live.sessionId !== entry.sessionId || fresh.storageKey !== storageKey || fresh.savedAt !== owner.savedAt) {
+            throw new Error('Native session changed');
+          }
+          return {
+            spawnedCwd: workspace,
+            sessionRoot: workspace,
+            permissionMode: workspaceModes.has(live.permissionMode) ? live.permissionMode : 'workspace',
+          };
+        },
+      });
+      if (!hasWorkspace(updated, workspace)) throw new Error('Native WeChat workspace was not saved');
+    }
+    return entry.sessionId;
+  }
+
+  async function restoreWorkspace(accountId, sender, savedAt) {
+    const config = current();
+    const owner = pairedIdentity(accountId, sender, undefined, config);
+    if (owner.savedAt === savedAt && owner.storageKey !== owner.sessionKey) await attachWorkspace(owner, config);
+  }
+
   async function reply(event, context) {
     const source = event.ctx;
     const key = event.sessionKey ?? source?.SessionKey;
@@ -208,27 +250,12 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     }
     try {
       const owner = pairedIdentity(source.AccountId, source.From, key, context.cfg);
-      const entry = await sessionEntry(key);
-      if (!entry?.sessionId) throw new Error('Missing native WeChat session');
-      const workspace = nativeSessionWorkspace(context.cfg, stateDirectory, key, true);
-      if (!hasWorkspace(entry, workspace)) {
-        const updated = await session.prepareSessionEntryPatch({
-          agentId: 'mask', sessionKey: key, preserveActivity: true, requireWriteSuccess: true,
-          prepare(live) {
-            if (live.sessionId !== entry.sessionId) throw new Error('Native session changed');
-            return {
-              spawnedCwd: workspace,
-              sessionRoot: workspace,
-              permissionMode: workspaceModes.has(live.permissionMode) ? live.permissionMode : 'workspace',
-            };
-          },
-        });
-        if (!hasWorkspace(updated, workspace)) throw new Error('Native WeChat workspace was not saved');
-      }
+      const sessionId = await attachWorkspace(owner, context.cfg);
       if (event.sendPolicy === 'allow') {
-        inbox.remember(owner, entry.sessionId, source);
+        inbox.remember(owner, sessionId, source);
         if (workbench && !event.isTailDispatch) {
-          try { recordWechatInput(workbench, owner, source); }
+          const { storageKey, ...routeOwner } = owner;
+          try { recordWechatInput(workbench, routeOwner, source); }
           catch { logException(report, 'workbench-message', 'Could not record WeChat input'); }
         }
       }
@@ -285,7 +312,7 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
       const directReply = nativeReplyId.test(event.metadata?.runId ?? '') && event.metadata?.channel === channel;
       const preparedByCore = ctx.sessionKey === identity.sessionKey && ctx.conversationId === event.to;
       const permitId = (content, files = media) => createHash('sha256')
-        .update(JSON.stringify([identity.sessionKey, content ?? '', files])).digest('hex');
+        .update(JSON.stringify([identity.sessionKey, identity.savedAt, identity.storageKey, content ?? '', files])).digest('hex');
       if (!directReply && !preparedByCore) {
         const key = permitId(event.content);
         const permit = approvedReplies.get(key);
@@ -296,7 +323,7 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
         if (--permit.count === 0) approvedReplies.delete(key);
       }
       if (media.length) {
-        const workspace = nativeSessionWorkspace(config, stateDirectory, identity.sessionKey);
+        const workspace = nativeSessionWorkspace(config, stateDirectory, identity.storageKey);
         if (!hasWorkspace(await sessionEntry(identity.sessionKey), workspace)) return cancel;
         for (const value of media) {
           if (typeof value !== 'string') return cancel;
@@ -337,5 +364,5 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     }
   }
 
-  return { reply, memoryOwner, officeTools, deliverOpcMedia, normalizeReplyMedia, sending, sent: reminders.sent };
+  return { reply, restoreWorkspace, memoryOwner, officeTools, deliverOpcMedia, normalizeReplyMedia, sending, sent: reminders.sent };
 }

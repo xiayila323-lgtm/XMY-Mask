@@ -39,6 +39,7 @@ export function createOfficeInbox(stateDirectory, pluginDir) {
           signal?.throwIfAborted();
           const sessionId = await verify();
           const own = item => item && item.sessionKey === owner.sessionKey && item.sessionId === sessionId &&
+            item.savedAt === owner.savedAt && item.storageKey === owner.storageKey &&
             item.accountId === owner.accountId && item.fromUserId === owner.fromUserId && item.expires > Date.now();
           if (Object.keys(args).length === 0) {
             const list = [];

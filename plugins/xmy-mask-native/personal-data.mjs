@@ -318,11 +318,13 @@ export function createPersonalTools(stateDirectory, identity, context) {
       },
     };
   }
-  const owner = identity.principalId ?? identity.sessionKey;
+  const owner = identity.principalId ?? identity.storageKey ?? identity.sessionKey;
   const memory = tool('xmy_mask_memory', '我的个人记忆',
     '列出、读取、保存或删除当前微信使用者的个人记忆。只在用户明确要求时保存或删除。get/delete 需要 key，save 需要 key 和 text。',
     memoryActions, { key: { type: 'string' }, text: { type: 'string' } },
-    args => memoryOperation(stateDirectory, owner, () => context.assertInvocationCurrent(), args));
+    args => identity.storageKey?.startsWith('pending:')
+      ? { status: 'pending', message: '工作台正在确认绑定，个人记忆暂未读写。' }
+      : memoryOperation(stateDirectory, owner, () => context.assertInvocationCurrent(), args));
   if (!identity.principalId) return [memory];
   const files = tool('xmy_mask_files', '我的微信附件',
     '查看当前主理人上传的附件。先用 list 取得文件 ID，再用 read 读取文本，或用 send 将原文件发回当前微信会话。',

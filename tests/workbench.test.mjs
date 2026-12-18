@@ -89,6 +89,42 @@ test('workbench queues the correct owners, only sends after applied and persists
   assert.equal(f.calls.length, 9);
 });
 
+test('only an applied binding with the precise native grant can reuse a durable phone space', async t => {
+  const f = fixture(t, ({ data }) => Response.json({ ok: true, applied: data.robot_id !== 'refused' }));
+  const first = bind('first');
+  const later = (account, delta) => ({ ...bind(account), savedAt: new Date(start + delta).toISOString() });
+  const key = b => f.wb.storageKey(owner(b));
+  f.wb.bound(first);
+  await f.wb.flush();
+  const original = key(first);
+  assert.equal(original, owner(first).sessionKey);
+  for (const change of [{ senderId: 'not-owner' }, { savedAt: 'other' }]) {
+    assert.notEqual(key({ ...first, ...change }), original);
+  }
+  const refused = later('refused', 1);
+  f.wb.bound(refused);
+  await f.wb.flush();
+  assert.notEqual(key(refused), original);
+  assert.equal(key(first), original);
+  const renewed = { ...later('renewed', 5), mobile: '0086' + first.mobile };
+  f.wb.bound(renewed);
+  assert.notEqual(key(renewed), original);
+  await f.wb.flush();
+  assert.equal(key(renewed), original);
+  assert.notEqual(key(first), original);
+  const late = later('older', 2);
+  f.wb.bound(late);
+  await f.wb.flush();
+  f.restart();
+  assert.notEqual(key(late), original);
+  assert.equal(key(renewed), original);
+  f.wb.expired(renewed);
+  assert.notEqual(key(renewed), original);
+  assert.notEqual(key(first), original);
+  assert.notEqual(key({ ...first, savedAt: 'public-reauthorization' }), original);
+  assert.equal(key(bind('public')), owner(bind('public')).sessionKey);
+});
+
 test('timeouts, 503 and duplicate acknowledgments keep the exact bytes after reopening', async t => {
   const f = fixture(t, (_, n) => {
     if (n === 1) throw Error('connection closed ' + token);
@@ -272,9 +308,14 @@ test('gateway service registers only with valid private configuration and runs o
   await jobs.get('callbacks').run();
   assert.equal(calls.length, 1);
   assert.equal(calls[0][0], origin + '/api/mask/robot/bind');
+  const tools = registerWorkbench({ ...api, registerService() {} }, { stateDirectory }, cfg);
+  const prior = tools.storageKey(owner(bind('one')));
+  assert.equal(prior, owner(bind('one')).sessionKey);
   service.stop();
   assert.equal(wb.bound, undefined);
+  assert.notEqual(tools.storageKey(owner(bind('one'))), prior);
   service.start(ctx);
+  assert.equal(tools.storageKey(owner(bind('one'))), prior);
   wb.userMessage(owner(bind('one')), user);
   await jobs.get('callbacks').run();
   assert.equal(calls.length, 2);

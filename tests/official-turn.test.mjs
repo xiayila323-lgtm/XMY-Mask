@@ -1,18 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createOfficialWechatTurn } from '../plugins/xmy-mask-native/weixin/official-turn.mjs';
+import { openWorkbench } from '../plugins/xmy-mask-native/weixin/workbench.mjs';
 import { createPersonalTools } from '../plugins/xmy-mask-native/personal-data.mjs';
 
 const channel = 'openclaw-weixin';
 const key = (account, sender) => ['agent', 'mask', channel, account, 'direct', sender].join(':');
 
-function fixture(renderWechatText, { opc, report, workbench, resolve = () => undefined } = {}) {
-  const state = mkdtempSync(join(tmpdir(), 'mask-native-chat-'));
+function fixture(renderWechatText, {
+  opc, report, workbench, resolve = () => undefined, state = mkdtempSync(join(tmpdir(), 'mask-native-chat-')),
+} = {}) {
   const publicWorkspace = join(state, 'public');
   mkdirSync(publicWorkspace);
   writeFileSync(join(publicWorkspace, 'IDENTITY.md'), '共享身份');
@@ -76,7 +78,7 @@ function fixture(renderWechatText, { opc, report, workbench, resolve = () => und
       assert.equal(hooks.memoryOwner(context)?.sessionKey, context.sessionKey);
     });
   };
-  return {hooks,state,cfg,saved,replies,incoming,deliver,edits:()=>edits};
+  return {hooks,state,cfg,saved,replies,incoming,deliver,json,edits:()=>edits};
 }
 
 test('only raw private WeChat input and its own attachment URLs reach the workbench', async () => {
@@ -418,6 +420,134 @@ test('native WeChat turns use personal memory without a business identifier', as
   assert.equal(f.hooks.memoryOwner(runtime('one', 'peer-one', key('two', 'peer-two'))), undefined);
 });
 
+function reconnectFixture(t) {
+  const state = mkdtempSync(join(tmpdir(), 'mask-reconnect-'));
+  const wb = openWorkbench({
+    stateDirectory: state, origin: 'https://workbench.example.invalid', token: 'fixture-only',
+    request: async () => Response.json({ ok: true, applied: true }),
+  });
+  t.after(() => {
+    wb.close();
+    if (state.startsWith(join(tmpdir(), 'mask-reconnect-'))) rmSync(state, { recursive: true, force: true });
+  });
+  const f = fixture(undefined, { state, workbench: wb });
+  const sender = 'peer-one@im.wechat';
+  let stamp = Date.parse('2026-12-01T09:00:00Z');
+  async function connect(id, mobile, { beforeConfirmation, send = true } = {}) {
+    const savedAt = new Date(++stamp).toISOString();
+    const sessionKey = key(id, sender);
+    f.json('accounts.json', ['two', id]);
+    f.json('accounts/' + id + '.json', { userId: sender, token: 'placeholder-' + stamp, savedAt });
+    f.json('accounts/' + id + '.context-tokens.json', { [sender]: 'context-' + stamp });
+    if (!f.saved.has(sessionKey)) f.saved.set(sessionKey, { sessionId: 'session-' + id });
+    if (mobile) {
+      wb.bound({ accountId: id, senderId: sender, savedAt, mobile });
+      if (beforeConfirmation) await beforeConfirmation(access(id, sender));
+      await wb.flush();
+    }
+    if (!send) return;
+    assert.equal(await f.incoming(id, { From: sender, To: sender, OriginatingTo: sender, SessionKey: sessionKey }), undefined);
+    return access(id, sender);
+  }
+  function access(id, peer) {
+    const sessionKey = key(id, peer);
+    const context = { agentId: 'mask', messageChannel: channel, agentAccountId: id,
+      requesterSenderId: peer, sessionKey, assertInvocationCurrent() {} };
+    const owner = f.hooks.memoryOwner(context);
+    assert.equal(owner?.sessionKey, sessionKey);
+    const [memory] = createPersonalTools(state, owner, context);
+    return {
+      root: f.saved.get(sessionKey).sessionRoot,
+      call: async args => JSON.parse((await memory.execute('memory', args)).content[0].text),
+      send: path => f.hooks.sending({ to: peer, content: '文件', metadata: { channel, accountId: id, mediaUrls: [path] } },
+        { channelId: channel, accountId: id, conversationId: peer, sessionKey }),
+    };
+  }
+  return { f, wb, connect, access, sender };
+}
+
+test('verified workbench reconnect retains legacy memory and files but sends only through the new bot', async t => {
+  const { f, wb, connect, access, sender } = reconnectFixture(t);
+  const mobile = '139' + '0'.repeat(7) + '1';
+  const old = await connect('legacy-im-bot');
+  const file = join(old.root, 'note.txt');
+  writeFileSync(file, 'private');
+  const get = { action: 'get', key: 'nickname' };
+  assert.equal((await old.call({ ...get, action: 'save', text: 'original' })).status, 'saved');
+  const current = await connect('renewed-im-bot', mobile);
+  assert.equal((await current.call(get)).memory?.text, 'original');
+  assert.equal(current.root, old.root);
+  assert.equal(readFileSync(join(current.root, 'note.txt'), 'utf8'), 'private');
+  assert.equal(await current.send(file), undefined);
+  assert.deepEqual(await old.send(file), { cancel: true });
+  const sent = [];
+  const writer = office(f, 'renewed-im-bot', async ({ mediaUrl }) => sent.push(mediaUrl), sender);
+  const receipt = await writer.write({ format: 'txt', title: '更新', sections: [{ heading: '记录', text: '已重连' }] });
+  assert.equal(receipt.delivery, 'submitted');
+  assert.deepEqual(sent, [join(old.root, receipt.filename)]);
+  await f.incoming('two');
+  const other = access('two', 'peer-two');
+  assert.equal((await other.call(get)).status, 'not_found');
+  assert.deepEqual(await other.send(file), { cancel: true });
+  assert.equal((await current.call({ ...get, action: 'save', text: 'updated' })).status, 'saved');
+  for (const id of ['legacy-im-bot', 'renewed-im-bot']) {
+    unlinkSync(join(f.state, channel, 'accounts', id + '.json'));
+  }
+  f.json('accounts.json', ['two']);
+  await wb.reconcile();
+  const next = await connect('again-im-bot', '+86' + mobile);
+  assert.equal((await next.call(get)).memory?.text, 'updated');
+  assert.equal(next.root, old.root);
+  assert.equal(await next.send(file), undefined);
+});
+
+test('upgrade restores a verified workspace before any new chat, without re-sending old messages', async t => {
+  const { f, wb, connect, access, sender } = reconnectFixture(t);
+  const mobile = '139' + '0'.repeat(7) + '1';
+  const old = await connect('legacy-im-bot');
+  const save = { action: 'save', key: 'nickname', text: 'private' };
+  await old.call(save);
+  await connect('next-im-bot', mobile, {
+    send: false,
+    async beforeConfirmation(pending) {
+      assert.equal((await pending.call(save)).status, 'pending');
+      assert.equal((await pending.call({action: 'list'})).status, 'pending');
+    },
+  });
+  await wb.restoreSpaces(f.hooks.restoreWorkspace);
+  const next = access('next-im-bot', sender);
+  assert.equal(next.root, old.root);
+  assert.equal((await next.call({action: 'list'})).memories.length, 1);
+  assert.equal(f.replies.size, 0);
+  const edits = f.edits();
+  await wb.restoreSpaces(f.hooks.restoreWorkspace);
+  assert.equal(f.edits(), edits);
+});
+
+test('ambiguous retired senders do not cause automatic takeover', async t => {
+  const { connect } = reconnectFixture(t);
+  const first = await connect('first-im-bot');
+  await first.call({action: 'save', key: 'alias', text: 'one'});
+  const second = await connect('second-im-bot');
+  const next = await connect('third-im-bot', '139' + '0'.repeat(7) + '3');
+  assert.notEqual(next.root, first.root);
+  assert.notEqual(next.root, second.root);
+  assert.deepEqual((await next.call({action: 'list'})).memories, []);
+});
+
+test('rebinding the same bot to another phone does not transfer private data', async t => {
+  const { connect } = reconnectFixture(t);
+  const prefix = '139' + '0'.repeat(7);
+  const first = await connect('same-im-bot', prefix + '1');
+  assert.equal((await first.call({ action: 'save', key: 'nickname', text: 'private' })).status, 'saved');
+  const file = join(first.root, 'private.txt');
+  writeFileSync(file, 'private');
+  const second = await connect('same-im-bot', prefix + '2');
+  assert.equal((await second.call({ action: 'get', key: 'nickname' })).status, 'not_found');
+  assert.notEqual(second.root, first.root);
+  assert.deepEqual(await second.send(file), { cancel: true });
+});
+
 test('a queued reply authorized by the native session can complete Tencent delivery once', async () => {
   const f = fixture();
   const context = { channelId:channel, accountId:'one', conversationId:'peer-one', sessionKey:key('one','peer-one') };
@@ -480,8 +610,7 @@ test('a queued attachment list permits each Tencent media unit with its own capt
   assert.deepEqual(await f.hooks.sending(event('', [paths[1]]), final), { cancel: true });
 });
 
-function office(f, id, send) {
-  const sender = 'peer-' + id;
+function office(f, id, send, sender = 'peer-' + id) {
   const context = {
     agentId: 'mask', messageChannel: channel, agentAccountId: id, requesterSenderId: sender,
     sessionKey: key(id, sender), sessionId: 'session-' + id,

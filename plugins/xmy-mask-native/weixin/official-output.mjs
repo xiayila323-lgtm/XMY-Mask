@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { consumeSharedReminderPermit, hasSharedReminderPermit } from '../proactive.mjs';
@@ -32,15 +32,40 @@ export function readNativeProof(state, identity) {
   if (!Array.isArray(listed) || listed.filter(id => id === accountId).length !== 1) {
     throw new Error('Unverified native WeChat account');
   }
+  return accountProof(accounts, accountId, identity.fromUserId);
+}
+
+function accountProof(accounts, accountId, sender) {
   const account = ordinaryJson(join(accounts, accountId + '.json'));
-  const fromUserId = identity.fromUserId ?? account?.userId;
+  const fromUserId = sender ?? account?.userId;
+  if (account?.userId !== fromUserId) throw new Error('Mismatched native sender');
   const contexts = ordinaryJson(join(accounts, accountId + '.context-tokens.json'));
   const contextToken = contexts && Object.hasOwn(contexts, fromUserId) ? contexts[fromUserId] : undefined;
-  if (typeof fromUserId !== 'string' || !fromUserId || account?.userId !== fromUserId || typeof account.token !== 'string' || !account.token.trim() ||
+  if (typeof fromUserId !== 'string' || !fromUserId || typeof account.token !== 'string' || !account.token.trim() ||
       typeof contextToken !== 'string' || !contextToken.trim()) {
     throw new Error('Unverified native WeChat recipient');
   }
   return { token: account.token, contextToken, fromUserId, savedAt: account.savedAt };
+}
+
+// Called once on first association, after readNativeProof verified the current
+// account. A retired credential proves historical ownership, never authority to send.
+export function retiredAccount(state, owner, unlinked) {
+  const dir = join(state, channel);
+  const listed = new Set(ordinaryJson(join(dir, 'accounts.json')));
+  const accounts = join(dir, 'accounts');
+  let prior;
+  for (const file of readdirSync(accounts)) {
+    const id = /^([a-z0-9][a-z0-9._-]{0,159})\.json$/u.exec(file)?.[1];
+    if (!id || listed.has(id) || /\.(?:sync|context-tokens)$/u.test(id) || !unlinked(id)) continue;
+    try {
+      const old = accountProof(accounts, id, owner.fromUserId);
+      if (!(Date.parse(old.savedAt) < Date.parse(owner.savedAt))) continue;
+    } catch { continue; }
+    if (prior) return;
+    prior = id;
+  }
+  return prior;
 }
 
 function array(value) {

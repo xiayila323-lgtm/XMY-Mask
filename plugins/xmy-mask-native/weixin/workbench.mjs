@@ -11,6 +11,7 @@ const digest = (...ids) => createHash('sha256').update(JSON.stringify(ids)).dige
 const robot = id => id.length <= 128 ? id : 'wx:' + digest(id);
 const backoff = [1000, 3000, 10_000, 30_000, 60_000];
 const active = row => row?.status === 'pending' || row?.status === 'bound';
+const detached = owner => 'unlinked:' + digest(owner.sessionKey, owner.savedAt);
 const bytes = value => Buffer.byteLength(value, 'utf8');
 const labels = new Map([['[图片]', 'image'], ['[视频]', 'video'], ['[语音]', 'voice'], ['[文件]', 'file']]);
 
@@ -79,6 +80,7 @@ export function openWorkbench({ stateDirectory, origin, token, now = Date.now, r
   db.exec([
     'PRAGMA secure_delete=ON',
     'CREATE TABLE IF NOT EXISTS links (account TEXT PRIMARY KEY, sender TEXT, saved TEXT, mobile TEXT, binding TEXT, status TEXT, changed INTEGER)',
+    'CREATE TABLE IF NOT EXISTS personal_spaces (phone_key TEXT PRIMARY KEY, owner TEXT UNIQUE, binding TEXT NOT NULL, saved INTEGER NOT NULL)',
     'CREATE TABLE IF NOT EXISTS outbox (seq INTEGER PRIMARY KEY, account TEXT, binding TEXT, kind TEXT, body TEXT, attempt INTEGER DEFAULT 0, due INTEGER DEFAULT 0)',
     'CREATE INDEX IF NOT EXISTS ordered ON outbox(account,seq)',
     'CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY, binding TEXT)',
@@ -86,6 +88,51 @@ export function openWorkbench({ stateDirectory, origin, token, now = Date.now, r
     'UPDATE outbox SET attempt=0, due=0 WHERE due=-1',
   ].join(';'));
   const find = db.prepare('SELECT * FROM links WHERE account=?');
+  const byPhone = db.prepare('SELECT owner, binding FROM personal_spaces WHERE phone_key=?');
+  const claimed = db.prepare('SELECT 1 FROM personal_spaces WHERE owner=?');
+  const phoneKey = mobile => digest(origin, mobile.slice(-11));
+  // Keep the data owner across authorization changes. A late callback for an
+  // older grant cannot give that connection access again.
+  const confirm = db.prepare('INSERT INTO personal_spaces(phone_key,binding,saved) VALUES(?,?,?) ' +
+    'ON CONFLICT(phone_key) DO UPDATE SET binding=excluded.binding,saved=excluded.saved WHERE excluded.saved>personal_spaces.saved');
+  function confirmSpace(row) {
+    if (row?.status === 'bound' && isMobileBind({ mobile: row.mobile }) && Number.isFinite(Date.parse(row.saved))) {
+      confirm.run(phoneKey(row.mobile), row.binding, Date.parse(row.saved));
+    }
+  }
+  for (const row of db.prepare("SELECT * FROM links WHERE status='bound'").all()) confirmSpace(row);
+
+  // Upgrade a live installation before the next scan can replace a links row.
+  // Resolve the owner through the same native proof as a real inbound turn.
+  async function restoreSpaces(restore) {
+    const rows = db.prepare("SELECT l.account,l.sender,l.saved FROM links l JOIN personal_spaces p ON p.binding=l.binding WHERE l.status='bound' AND p.owner IS NULL").all();
+    for (const row of rows) {
+      try { await restore(row.account, row.sender, row.saved); }
+      catch { warn('Mask workbench could not restore an existing workspace. The next verified message will check it.'); }
+    }
+  }
+
+  // Only a verified native turn can resolve a profile. Neither the mobile
+  // nor the old session is accepted from tool arguments or a public QR.
+  function storageKey(owner, legacy) {
+    const row = find.get(owner.accountId);
+    if (!row && !claimed.get(owner.sessionKey)) return owner.sessionKey;
+    if (row?.status === 'pending' && row.sender === owner.fromUserId && row.saved === owner.savedAt) return 'pending:' + row.binding;
+    if (row?.status !== 'bound' || row.sender !== owner.fromUserId || row.saved !== owner.savedAt) return detached(owner);
+    const phone = phoneKey(row.mobile);
+    const space = byPhone.get(phone);
+    if (space?.binding !== row.binding) return detached(owner);
+    if (space.owner) return space.owner;
+    // The first link may have a pre-workbench workspace. Attach it in place,
+    // never copy its files, credentials, transcript or personal memory.
+    const previous = legacy?.(id => !find.get(id));
+    let key = previous && !claimed.get(previous) ? previous : owner.sessionKey;
+    if (claimed.get(key)) key = 'workbench:' + randomUUID();
+    db.prepare('UPDATE personal_spaces SET owner=? WHERE phone_key=? AND binding=? AND owner IS NULL')
+      .run(key, phone, row.binding);
+    const saved = byPhone.get(phone);
+    return saved?.binding === row.binding && saved.owner ? saved.owner : detached(owner);
+  }
   const enqueue = db.prepare('INSERT INTO outbox(account,binding,kind,body) VALUES(?,?,?,?)');
   const heads = db.prepare('SELECT * FROM outbox WHERE seq IN (SELECT min(seq) FROM outbox GROUP BY account) AND due BETWEEN 0 AND ? ORDER BY seq LIMIT 8');
   const remember = db.prepare('INSERT OR IGNORE INTO seen VALUES(?,?)');
@@ -210,8 +257,9 @@ export function openWorkbench({ stateDirectory, origin, token, now = Date.now, r
     transaction(() => {
       remove.run(row.seq);
       if (opening) {
-        db.prepare("UPDATE links SET status=? WHERE binding=? AND status='pending'")
+        const applied = db.prepare("UPDATE links SET status=? WHERE binding=? AND status='pending'")
           .run(result?.applied ? 'bound' : 'stale', row.binding);
+        if (result?.applied && applied.changes) confirmSpace(find.get(row.account));
         if (!result?.applied) {
           db.prepare('DELETE FROM outbox WHERE binding=?').run(row.binding);
           db.prepare('DELETE FROM seen WHERE binding=?').run(row.binding);
@@ -230,7 +278,7 @@ export function openWorkbench({ stateDirectory, origin, token, now = Date.now, r
     }
   }
   return {
-    bound, expired, userMessage, reconcile,
+    bound, expired, userMessage, reconcile, storageKey, restoreSpaces,
     flush(signal) { return running ??= drain(signal).finally(() => { running = undefined; }); },
     close: () => db.close(),
   };
@@ -238,7 +286,7 @@ export function openWorkbench({ stateDirectory, origin, token, now = Date.now, r
 
 // Tool discovery also registers the plugin. Only a running service owns a store.
 const services = new Map();
-export function registerWorkbench(api, { stateDirectory, stockPackage }, env = process.env) {
+export function registerWorkbench(api, { stateDirectory, stockPackage, restore }, env = process.env) {
   const { MASK_WORKBENCH_ORIGIN: origin, MASK_WORKBENCH_TOKEN_FILE: file } = env;
   if (!origin && !file) return;
   if (!file || !isAbsolute(file) || !origin?.startsWith('https://') || !URL.canParse(origin) || new URL(origin).origin !== origin) {
@@ -271,6 +319,7 @@ export function registerWorkbench(api, { stateDirectory, stockPackage }, env = p
             Date.now() + guard.getRemainingPauseMs(id) - 3600_000 >= Date.parse(saved));
         } catch { logger.warn('Mask workbench could not verify WeChat account status.'); }
       } });
+      if (restore) return store.restoreSpaces(restore);
     },
     stop() {
       if (services.get(key) === store) services.delete(key);
@@ -280,6 +329,7 @@ export function registerWorkbench(api, { stateDirectory, stockPackage }, env = p
   });
   return {
     get bound() { return services.get(key)?.bound; },
+    storageKey(owner, legacy) { return services.get(key)?.storageKey(owner, legacy) ?? detached(owner); },
     expired(proof) { services.get(key)?.expired(proof); },
     userMessage(owner, item) { services.get(key)?.userMessage(owner, item); },
   };

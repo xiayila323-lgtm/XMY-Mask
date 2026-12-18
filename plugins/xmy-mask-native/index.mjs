@@ -172,7 +172,9 @@ function registerShared(api, config) {
     const posterLookup = createColumbusPosterLookup(config.columbus?.posterDns);
     const stockPackage = api.config.plugins?.load?.paths?.find(path =>
       path.endsWith('openclaw-weixin') && path.includes('@tencent-weixin'));
-    const workbench = registerWorkbench(api, { stateDirectory, stockPackage });
+    const workbench = registerWorkbench(api, { stateDirectory, stockPackage,
+      restore: (...args) => stock.restoreWorkspace(...args),
+    });
     registerWechatBind(api, { sdk, stateDirectory, stockPackage, routingSdkPath: config.routingSdkPath, current, workbench });
     let markdownModule;
     // Match Tencent's sendText filter before approving any exact-text delivery.
@@ -240,7 +242,8 @@ function registerShared(api, config) {
       if (!owner) return null;
       const assertCurrent = () => {
         context.assertInvocationCurrent();
-        if (stock.memoryOwner(context)?.sessionKey !== owner.sessionKey) {
+        const fresh = stock.memoryOwner(context);
+        if (fresh?.sessionKey !== owner.sessionKey || fresh.savedAt !== owner.savedAt || fresh.storageKey !== owner.storageKey) {
           throw new Error('Mask WeChat session ownership changed');
         }
       };
