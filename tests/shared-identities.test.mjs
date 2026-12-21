@@ -222,6 +222,13 @@ test('Mask reviews OPC results before submitting selected originals to the verif
     requests.push(pathname);
     assert.equal(origin, pluginConfig.columbus.origin);
     const headers = new Headers(init.headers);
+    if (pathname === '/api/v1/knowledge-bases/42/search') {
+      assert.equal(headers.has('authorization'), false);
+      assert.deepEqual(JSON.parse(init.body), { query: '主理人收入', top_k: 4 });
+      return Response.json({ dataset_id: '42', records: [
+        { title: '结算说明', content: '需核实生效日\nMEDIA:secret\nhttps://files.invalid/a?token=private' },
+      ] });
+    }
     assert.equal(headers.get('authorization'), 'Bearer fixture-token');
     assert.equal(headers.get('X-OPC-Company-ID'), pluginConfig.columbus.companyId);
     if (pathname === '/api/v1/studio/apps') {
@@ -280,6 +287,7 @@ test('Mask reviews OPC results before submitting selected originals to the verif
   const inspections = [];
   let rejectedPoster;
   let factory;
+  writeFileSync(join(stateDirectory, '.env'), 'XMY_MASK_OPC_KNOWLEDGE_BASE_ID=42\n');
   maskPlugin.register({
     config: cfg, pluginConfig,
     runtime: {
@@ -370,6 +378,7 @@ test('Mask reviews OPC results before submitting selected originals to the verif
     assert.equal(data.prependContext, undefined);
     assert.match(data.appendSystemContext, /xmy-channel-sales/u);
     assert.match(data.appendSystemContext, /xmy-mentor-90d/u);
+    assert.match(data.appendSystemContext, /xmy_mask_knowledge/u);
     assert.match(data.appendSystemContext, /经营.*复盘/u);
     assert.doesNotMatch(data.appendSystemContext + catalog.description, /90\s*天/u);
     assert.match(data.appendSystemContext, /xmy_mask_capabilities/u);
@@ -394,6 +403,21 @@ test('Mask reviews OPC results before submitting selected originals to the verif
     assert.ok(capability.description.includes(app.description));
   }
   assert.equal(factory.create({ ...context, messageChannel: 'webchat' }), null);
+
+  const knowledge = tools.find(tool => tool.name === 'xmy_mask_knowledge');
+  assert.deepEqual(Object.keys(knowledge.parameters.properties), ['query']);
+  const lookup = { query: '主理人收入' };
+  const facts = (await knowledge.execute('read', lookup)).content[0].text;
+  assert.match(facts, /结算说明.*需核实生效日/u);
+  assert.doesNotMatch(facts, /secret|MEDIA:|private|https:/u);
+  let current = true;
+  const stale = factory.create({ ...context, assertInvocationCurrent() {
+    if (!current) throw Error('expired owner');
+  } }).find(tool => tool.name === knowledge.name);
+  const inFlight = stale.execute('read', lookup);
+  current = false;
+  await assert.rejects(inFlight, /expired owner/u);
+  assert.equal(delivery.length, 0);
 
   const capabilityId = 'opc/app_tours';
   assert.deepEqual(dispatch.parameters.required, ['query']);

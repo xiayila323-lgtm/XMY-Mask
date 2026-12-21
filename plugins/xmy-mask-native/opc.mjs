@@ -1,4 +1,5 @@
 import { readOpcResult } from './columbus.mjs';
+import { redact } from './privacy.mjs';
 
 const demoOrigin = 'https://testserver-opc.xmy.club';
 const prefix = 'opc/'; // A slash cannot occur in a company JSON capability ID.
@@ -72,7 +73,7 @@ async function waitFor(task, signal) {
 
 // One client per plugin registration. The directory contains public metadata
 // only. A deployment can still rotate its external token without a restart.
-export function createOpcClient({ origin, companyId }, readToken, fetchImpl = (...args) => fetch(...args)) {
+export function createOpcClient({ origin, companyId, knowledgeBaseId }, readToken, fetchImpl = (...args) => fetch(...args)) {
   const url = new URL(origin);
   if (url.protocol !== 'https:' || url.href !== url.origin + '/' ||
       typeof companyId !== 'string' || !/^[a-zA-Z0-9_.:-]{1,160}$/.test(companyId)) throw Error('Invalid OPC endpoint');
@@ -124,6 +125,46 @@ export function createOpcClient({ origin, companyId }, readToken, fetchImpl = (.
     await response.body?.cancel();
     return { status: response.status === 401 ? 'provider_unauthorized' :
       response.status === 403 ? 'forbidden' : 'unavailable' };
+  }
+
+  // The shared knowledge API takes business keywords only. It does not use
+  // Studio login, company headers, digital employee history or WeChat IDs.
+  async function searchKnowledge(query, signal) {
+    if (typeof query !== 'string' || !query.trim() || query.length > 180 ||
+        redact(query) !== query || /[\r\n]|https?:\/\/|wxid_|订单(?:编号|号)\s*[:：#]?\s*[\da-z]/iu.test(query) ||
+        /(?:1[3-9]\d{9}|\d{11,})/u.test(query.normalize('NFKC').replace(/[\s-]/gu, ''))) return { status: 'invalid_query' };
+    const deadline = AbortSignal.timeout(25_000);
+    const stop = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    stop.throwIfAborted();
+    try {
+      const response = await fetchImpl(origin + '/api/v1/knowledge-bases/' + knowledgeBaseId + '/search', {
+        method: 'POST', redirect: 'error', signal: stop, headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: query.trim(), top_k: 4 }),
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        return { status: [401, 403].includes(response.status) ? 'forbidden' : 'unavailable' };
+      }
+      const data = await response.json();
+      stop.throwIfAborted();
+      if (String(data?.dataset_id) !== knowledgeBaseId || !Array.isArray(data.records)) return { status: 'unavailable' };
+      if (!data.records.length) return { status: 'no_match' };
+      const sources = [];
+      for (const row of data.records) {
+        if (typeof row?.content !== 'string' || !row.content.trim()) continue;
+        const text = row.content.trim();
+        const name = row.title || row.document_name;
+        sources.push({
+          title: typeof name === 'string' ? name.slice(0, 120) : undefined,
+          text: text.slice(0, 1600), ...(text.length > 1600 && { truncated: true }),
+        });
+        if (sources.length === 4) break;
+      }
+      return sources.length ? { status: 'ok', sources } : { status: 'unavailable' };
+    } catch {
+      signal?.throwIfAborted();
+      return { status: deadline.aborted ? 'timeout' : 'unavailable' };
+    }
   }
 
   async function load() {
@@ -264,5 +305,6 @@ export function createOpcClient({ origin, companyId }, readToken, fetchImpl = (.
     }
   }
   const nameFor = id => directory?.result.capabilities.find(app => app.id === id)?.name;
-  return { list, dispatch, currentToken, nameFor };
+  const enabled = typeof knowledgeBaseId === 'string' && /^[1-9]\d{0,18}$/u.test(knowledgeBaseId);
+  return { list, dispatch, currentToken, nameFor, searchKnowledge: enabled ? searchKnowledge : undefined };
 }

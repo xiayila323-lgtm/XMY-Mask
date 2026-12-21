@@ -142,6 +142,59 @@ test('OPC revalidates ownership on upload login renewal and never offers an echo
   }
 });
 
+test('company facts are read from one configured OPC collection without login or Studio headers', async () => {
+  const settings = { ...server, knowledgeBaseId: '42' };
+  const requests = [];
+  const client = createOpcClient(settings, () => assert.fail('unexpected credential access'), async (url, options) => {
+    requests.push({ url, ...options, body: JSON.parse(options.body) });
+    return Response.json({ dataset_id: '42', records: [
+      { document_name: '平台概况', content: ' 一段有来源的说明 ', media: ['private'], retrieval_trace: 'private' },
+      { title: '条款', content: '长'.repeat(1700) }, ...Array(4).fill({ content: '其他' }),
+    ] });
+  });
+  for (const query of ['', '客户 13800000000', '客户 138 0000 0000', 'a@example.org',
+    '订单号 XMY2026122112349 结算', '订单号：ABC123', 'api_key=example_test 主理人权益', '对话\n第二行', 'https://example.org', 'x'.repeat(181)]) {
+    assert.equal((await client.searchKnowledge(query)).status, 'invalid_query');
+  }
+  assert.equal(requests.length, 0);
+  const result = await client.searchKnowledge(' 享梦游是什么 ');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, server.origin + '/api/v1/knowledge-bases/42/search');
+  assert.equal(requests[0].method, 'POST');
+  assert.equal(requests[0].redirect, 'error');
+  assert.deepEqual(requests[0].headers, { 'Content-Type': 'application/json' });
+  assert.deepEqual(requests[0].body, { query: '享梦游是什么', top_k: 4 });
+  assert.equal(result.status, 'ok');
+  assert.equal(result.sources.length, 4);
+  assert.deepEqual(result.sources[0], { title: '平台概况', text: '一段有来源的说明' });
+  assert.equal(result.sources[1].truncated, true);
+  assert.equal(result.sources[1].text.length, 1600);
+});
+
+test('knowledge search distinguishes missing configuration, empty matches, failure and cancellation', async () => {
+  for (const knowledgeBaseId of [undefined, '', '0', '42/../43', '-1']) {
+    assert.equal(createOpcClient({ ...server, knowledgeBaseId }).searchKnowledge, undefined);
+  }
+  const settings = { ...server, knowledgeBaseId: '42' };
+  for (const [response, status] of [
+    [Response.json({ dataset_id: 42, records: [] }), 'no_match'],
+    [Response.json({ dataset_id: 43, records: [{ content: 'foreign' }] }), 'unavailable'],
+    [Response.json({ dataset_id: 42, records: [{}] }), 'unavailable'],
+    [new Response('internal', { status: 403 }), 'forbidden'],
+    [new Response('internal', { status: 502 }), 'unavailable'],
+    [new Response('not JSON'), 'unavailable'],
+  ]) {
+    const client = createOpcClient(settings, undefined, async () => response);
+    assert.deepEqual(await client.searchKnowledge('主理人权益'), { status });
+  }
+  const stop = new AbortController();
+  const client = createOpcClient(settings, undefined, async () => {
+    stop.abort();
+    return Response.json({ dataset_id: 42, records: [{ content: 'cancelled' }] });
+  });
+  await assert.rejects(client.searchKnowledge('结算', stop.signal), { name: 'AbortError' });
+});
+
 test('one test-app conversation runs in order and starts fresh when the WeChat owner changes', async () => {
   const fresh = [], first = Promise.withResolvers(), release = Promise.withResolvers();
   const client = createOpcClient(server, () => 'token', async (url, options) => {

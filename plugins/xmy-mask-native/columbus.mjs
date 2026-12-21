@@ -8,16 +8,20 @@ const maxStreamChars = 4 * 1024 * 1024;
 const separator = /\r?\n\r?\n/u;
 const finalEvents = new Set(['chunk', 'final_summary', 'final_summary_chunk', 'workflow_step', 'workflow_pending_input', 'done', 'error']);
 
-export function readColumbusToken(stateDirectory, env = process.env) {
+export function readOpcSetting(stateDirectory, key, env = process.env) {
   if (stateDirectory) {
     try {
-      const token = parseEnv(readFileSync(join(stateDirectory, '.env'), 'utf8')).XMY_MASK_OPC_TOKEN;
-      if (token !== undefined) return token || undefined;
+      const value = parseEnv(readFileSync(join(stateDirectory, '.env'), 'utf8'))[key];
+      if (value !== undefined) return value || undefined;
     } catch (error) {
       if (error.code !== 'ENOENT') return undefined;
     }
   }
-  return env.XMY_MASK_OPC_TOKEN;
+  return env[key];
+}
+
+export function readColumbusToken(stateDirectory, env) {
+  return readOpcSetting(stateDirectory, 'XMY_MASK_OPC_TOKEN', env);
 }
 
 export function createColumbusPosterLookup(settings, fetchImpl = fetch) {
