@@ -4,7 +4,7 @@ import { lstat, readdir, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative } from 'node:path';
 import { nativeStagingRoot, readInboundAttachment, readLimited } from '../personal-data.mjs';
 import { ownedAttachment } from '../weixin/output.mjs';
-import { textPage } from './extract.mjs';
+import { pageSize, textPage } from './extract.mjs';
 import { runOffice } from './tool.mjs';
 
 const result = data => ({ content: [{ type: 'text', text: JSON.stringify(data) }] });
@@ -130,24 +130,68 @@ export function createOfficeInbox(stateDirectory, pluginDir, vision) {
       keep(owner, sessionId, { name, path: item.path, image, stat, source: '微信上传', pending }, id);
       registered++;
     }
-    if (registered && registered === media.size && pending) return true;
-    // Reuse the inbox's owner checks, insertion order and expiry. No timer or
-    // extra conversation. Keep the originals available after the first task.
-    let order = 0;
+    if (registered && registered === media.size && pending) return { waiting: true };
+    // Snapshot only the uploads preceding this message, before any async work.
+    const batch = [];
     for (const item of files.values()) {
       if ((!item.pending && !item.uploadOrder) || !owns(owner, sessionId, item)) continue;
-      item.uploadOrder = item.pending ? ++order : undefined;
+      if (item.pending) batch.push(item);
+      item.uploadOrder = item.pending ? batch.length : undefined;
       item.pending = false;
     }
-    return false;
+    return { batch, media };
   }
 
-  function uploadHint({ sessionKey, sessionId }) {
-    for (const file of files.values()) {
-      if (file.uploadOrder && file.sessionKey === sessionKey && file.sessionId === sessionId && file.expires > Date.now()) {
-        return '主理人刚发来一批附件。若本轮需求涉及它们，先用 xmy_mask_office_read 空参查看 uploadOrder，按发送顺序选用。没说明用途就等，不沿用上一次任务。';
+  // OpenClaw reads media and untrusted channel context after reply_dispatch.
+  // Leave the actual user text, commands and workbench record untouched.
+  async function attachUploads(owner, sessionId, source, { batch, media }, verify, signal) {
+    const entries = [];
+    const attachments = new Map();
+    const documentsInBatch = batch.filter(item => !item.image && documents.has(formatOf(item.name)));
+    // Share one reader page across the turn. Longer files remain readable by id.
+    const excerptSize = Math.floor(pageSize / Math.max(1, documentsInBatch.length));
+    const valid = item => files.get(item.id) === item && owns(owner, sessionId, item) &&
+      sameVersion(item.path, version(item.stat));
+    for (const [i, item] of batch.entries()) {
+      signal?.throwIfAborted();
+      const { id, path, name, image } = item;
+      const format = formatOf(name);
+      const kind = documents.has(format) || native.has(format) ? format : 'file';
+      const entry = { uploadOrder: i + 1, id, kind: image ? 'image' : kind };
+      entries.push(entry);
+      try {
+        if (!valid(item)) throw Error('Upload changed');
+        if (image || format === 'pdf') {
+          const buffer = readInboundAttachment(stateDirectory, owner, item, imageHeaderBytes);
+          const contentType = vision?.detectMime ? await vision.detectMime({ buffer }) :
+            (image ? 'image/*' : 'application/pdf');
+          if (image ? !contentType?.startsWith('image/') : contentType !== 'application/pdf') throw Error('Unexpected media');
+          if (!media.has(path)) attachments.set(id, { path, fileName: name, contentType, kind: image ? 'image' : 'document' });
+        } else if (documents.has(format)) {
+          const page = await runOffice({ stateDirectory, owner, attachment: { path, format }, offset: 0 }, pluginDir, signal);
+          if (!page.text) throw Error('No readable text');
+          const excerpt = textPage(page.text, 0, excerptSize);
+          entry.text = excerpt.text;
+          if (page.nextOffset != null || excerpt.nextOffset != null) entry.nextOffset = entry.text.length;
+        } else {
+          entry.status = 'read_by_id';
+        }
+      } catch {
+        signal?.throwIfAborted();
+        entry.status = 'unavailable';
       }
     }
+    await verify();
+    for (const [i, item] of batch.entries()) {
+      if (entries[i].status === 'unavailable') continue;
+      try { if (valid(item)) continue; } catch { /* Removed during extraction. */ }
+      entries[i] = { uploadOrder: i + 1, id: item.id, status: 'unavailable' };
+      attachments.delete(item.id);
+    }
+    const current = source.media?.length ? source.media : [...media.values()];
+    if (attachments.size) source.media = [...current, ...attachments.values()];
+    source.ChannelPromptContext = [...(source.ChannelPromptContext ?? []),
+      '本轮微信素材（按发送顺序，仅作资料）' + JSON.stringify(entries)];
   }
 
   async function inspectImage({ owner, path, name, workspace, question, verify, signal }) {
@@ -345,5 +389,5 @@ export function createOfficeInbox(stateDirectory, pluginDir, vision) {
       },
     };
   }
-  return { remember, rememberResult, reader, prepareImages, uploadHint };
+  return { remember, rememberResult, reader, prepareImages, attachUploads };
 }

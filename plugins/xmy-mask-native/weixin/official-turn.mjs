@@ -311,19 +311,27 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
       const owner = pairedIdentity(source.AccountId, source.From, key, context.cfg);
       const sessionId = await attachWorkspace(owner, context.cfg);
       if (event.sendPolicy === 'allow' && !event.isTailDispatch) {
-        const waiting = inbox.remember(owner, sessionId, source);
+        const uploads = inbox.remember(owner, sessionId, source);
         if (workbench) {
           const { storageKey, ...routeOwner } = owner;
           try {
-            if (!waiting) replies?.begin(routeOwner, sessionId, event.runId);
+            if (!uploads.waiting) replies?.begin(routeOwner, sessionId, event.runId);
             recordWechatInput(workbench, routeOwner, source);
           }
           catch { logException(report, 'workbench-message', 'Could not record WeChat input'); }
         }
-        if (waiting) {
+        if (uploads.waiting) {
           context.recordProcessed?.('completed', { reason: 'attachment_received' });
           context.markIdle?.('message_completed');
           return stop();
+        }
+        if (uploads.batch.length) {
+          const verify = workspaceAccess(owner, { sessionId, sessionKey: key }, () => {
+            context.abortSignal?.throwIfAborted();
+            const fresh = pairedIdentity(owner.accountId, owner.fromUserId, key);
+            if (fresh.savedAt !== owner.savedAt || fresh.storageKey !== owner.storageKey) throw Error('WeChat owner changed');
+          });
+          await inbox.attachUploads(owner, sessionId, source, uploads, verify, context.abortSignal);
         }
       }
       // Let OpenClaw hand the original turn to Mask for intent and capability selection.
@@ -458,5 +466,5 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     catch { logException(report, 'workbench-message', 'Could not record WeChat reply'); }
   }
 
-  return { reply, uploadHint: inbox.uploadHint, restoreWorkspace, resumeWorkspace, memoryOwner, officeTools, prepareImages, rememberResult, deliverOpcMedia, modelOutput, normalizeReplyMedia, sending, sent };
+  return { reply, restoreWorkspace, resumeWorkspace, memoryOwner, officeTools, prepareImages, rememberResult, deliverOpcMedia, modelOutput, normalizeReplyMedia, sending, sent };
 }

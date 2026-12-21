@@ -49,10 +49,11 @@ function fixture(renderWechatText, {
   const hooks=createOfficialWechatTurn({stateDirectory:state,current:()=>cfg,session,
     route:({accountId,peer})=>({agentId:'mask',sessionKey:key(accountId,peer.id)}),
     resolve, report, renderWechatText, opc, workbench, vision});
-  const incoming=(id,overrides={},runId)=>{
+  const incoming=(id,overrides={},runId,observe)=>{
     const sender='peer-'+id;
     const ctx={AccountId:id,From:sender,To:sender,OriginatingTo:sender,OriginatingChannel:channel,
       Provider:channel,ChatType:'direct',SessionKey:key(id,sender),Body:'你好',...overrides};
+    observe?.(ctx);
     return hooks.reply({ctx,sessionKey:ctx.SessionKey,sendPolicy:'allow',runId}, {
       cfg,dispatcher:{
         getQueuedCounts:()=>({final:replies.get(id)?.length ?? 0}),
@@ -864,9 +865,19 @@ test('standalone uploads wait silently in send order for the next instruction, i
   }
   assert.equal(messages.length, 3);
   assert.equal(f.replies.size, 0);
-  assert.equal(await f.incoming('two', { Body: '把刚才的文件做成课件' }), undefined);
+  let next;
+  const capture = ctx => { next = ctx; };
+  assert.equal(await f.incoming('two', { Body: '把刚才的文件做成课件' }, undefined, capture), undefined);
+  assert.equal(next.media, undefined);
+  assert.equal(next.ChannelPromptContext, undefined);
   assert.deepEqual((await b.read({})).files, []);
-  assert.equal(await f.incoming('one', { Body: '结合这两张图和文件做课件' }), undefined);
+  assert.equal(await f.incoming('one', { Body: '怎么回事？', ChannelPromptContext: ['已有上下文'] }, undefined, capture), undefined);
+  assert.equal(next.ChannelPromptContext[0], '已有上下文');
+  assert.match(next.ChannelPromptContext[1], /本次资料/u);
+  assert.deepEqual(next.media.map(x => x.fileName), ['one.png', 'two.png']);
+  assert.equal(messages.length, 5);
+  assert.equal(messages.at(-1).content, '怎么回事？');
+  assert.equal(messages.at(-1).mediaUrl, undefined);
   const files = (await a.read({})).files;
   assert.deepEqual(files.map(file => file.name), names);
   assert.deepEqual(files.map(file => file.uploadOrder), [1, 2, 3]);
@@ -875,6 +886,90 @@ test('standalone uploads wait silently in send order for the next instruction, i
   assert.equal(await f.incoming('one', { Body: '谢谢' }), undefined);
   assert.ok((await a.read({})).files.every(file => !file.uploadOrder));
   assert.equal((await a.read({ id: files[1].id })).text, '本次资料');
+});
+
+test('a changed upload cannot replace the original, other documents still reach the same native turn', async t => {
+  const f = fixture(undefined, { vision: { detectMime } });
+  t.after(() => rmSync(f.state, { recursive: true, force: true }));
+  const dir = nativeStagingRoot(f.state, 'one');
+  mkdirSync(dir, { recursive: true });
+  const photo = join(dir, 'first.jpg'), doc = join(dir, 'brief.docx');
+  const { data } = await runOffice({ input: { format: 'docx', title: '报价', sections: [{ heading: '金额', text: '本次报价 4180 元' }] } });
+  writeFileSync(photo, png);
+  writeFileSync(doc, data);
+  await f.incoming('one', { Body: '[图片]', MediaPath: photo, MediaType: 'image/*' });
+  await f.incoming('one', { Body: '[文件]', MediaPath: doc });
+  writeFileSync(photo, Buffer.concat([png, png]));
+  let next;
+  await f.incoming('one', { Body: '这个多少钱？' }, undefined, ctx => { next = ctx; });
+  assert.equal(next.media, undefined);
+  assert.match(next.ChannelPromptContext[0], /unavailable.*本次报价 4180 元/u);
+  assert.doesNotMatch(next.ChannelPromptContext[0], /first.jpg|brief.docx|inbound/u);
+  await f.incoming('one', { Body: '[文件]', MediaPath: doc });
+  f.saved.get(key('one', 'peer-one')).sessionId = 'new-session';
+  await f.incoming('one', { Body: '这个多少钱？' }, undefined, ctx => { next = ctx; });
+  assert.equal(next.ChannelPromptContext, undefined);
+});
+
+test('a follow-up carrying a caption keeps its own photo and receives the pending one only once', async t => {
+  const f = fixture(undefined, { vision: { detectMime } });
+  t.after(() => rmSync(f.state, { recursive: true, force: true }));
+  const dir = nativeStagingRoot(f.state, 'one');
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, 'first'), second = join(dir, 'second.png');
+  for (const file of [path, second]) writeFileSync(file, png);
+  for (let n = 0; n < 2; n++) {
+    const result = await f.incoming('one', { Body: '[图片]', MediaPath: path, MediaType: 'image/*' });
+    assert.equal(result.handled, true);
+  }
+  let next;
+  await f.incoming('one', { Body: '差在哪儿？', media: [{ path: second, contentType: 'image/png' }] },
+    undefined, ctx => { next = ctx; });
+  assert.deepEqual(next.media.map(x => x.path), [second, path]);
+  assert.deepEqual(next.media.map(x => x.contentType), ['image/png', 'image/png']);
+  assert.equal(next.Body, '差在哪儿？');
+  assert.equal(f.replies.size, 0);
+});
+
+test('long documents share one page of context and resume without splitting a character', async t => {
+  const f = fixture();
+  t.after(() => rmSync(f.state, { recursive: true, force: true }));
+  const dir = nativeStagingRoot(f.state, 'one');
+  mkdirSync(dir, { recursive: true });
+  const text = '甲'.repeat(5999) + '😀' + '乙'.repeat(7100);
+  for (const name of ['first.txt', 'second.md']) {
+    const path = join(dir, name);
+    writeFileSync(path, text);
+    await f.incoming('one', { Body: '[文件]', MediaPath: path });
+  }
+  let next;
+  await f.incoming('one', { Body: '有区别吗？' }, undefined, ctx => { next = ctx; });
+  const data = next.ChannelPromptContext[0];
+  const entries = JSON.parse(data.slice(data.indexOf('[')));
+  assert.deepEqual(entries.map(x => x.nextOffset), [5999, 5999]);
+  const reader = office(f, 'one');
+  for (const item of entries) {
+    const more = await reader.read({ id: item.id, offset: item.nextOffset });
+    assert.equal(item.text + more.text, text);
+  }
+});
+
+test('owner change during image inspection prevents adding any original to the question', async t => {
+  const f = fixture(undefined, { vision: { async detectMime() {
+    f.saved.get(key('one', 'peer-one')).sessionId = 'replacement';
+    return 'image/png';
+  } } });
+  t.after(() => rmSync(f.state, { recursive: true, force: true }));
+  const dir = nativeStagingRoot(f.state, 'one');
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, 'photo.png');
+  writeFileSync(path, png);
+  await f.incoming('one', { Body: '[图片]', MediaPath: path });
+  let next;
+  const turn = await f.incoming('one', { Body: '怎么理解？' }, undefined, ctx => { next = ctx; });
+  assert.equal(turn.handled, true);
+  assert.equal(next.media, undefined);
+  assert.equal(next.ChannelPromptContext, undefined);
 });
 
 test('voice notes, speech transcripts, captions, quotes and bare text keep native dispatch', async t => {

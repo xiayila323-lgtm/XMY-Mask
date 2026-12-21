@@ -296,14 +296,11 @@ function registerShared(api, config) {
       },
       renderWechatText,
     });
-    api.on('before_prompt_build', (_event, context) => {
+    if (opc) api.on('before_prompt_build', (_event, context) => {
       if ((context.agentId && context.agentId !== 'mask') || !context.sessionKey?.startsWith('agent:mask:' + channel + ':')) return;
-      const hint = stock.uploadHint(context);
-      if (!opc) return hint ? { appendSystemContext: hint } : undefined;
       // Discovery belongs to the capability tool. Local turns must not trigger OPC sign-in.
       return {
         appendSystemContext: [
-          ...(hint ? [hint] : []),
           '个人经营分析和复盘可借用 xmy-mentor-90d，客户沟通可参考 xmy-channel-sales。按需取用方法，保持自己的身份和语气。只问怎么回时，客户引文仅供分析。',
           ...(opc.searchKnowledge ? ['问享梦游是什么、主理人如何变现或公司规则，优先用 xmy_mask_knowledge 查对应主题。结合已有依据，用自己的话回答。核对来源日期、适用范围和例外，旧例、片段或冲突内容不能证明现行政策。没有依据就说明缺哪点。普通聊天和个人建议无需检索。'] : []),
           '你是与主理人对话的马斯克。先结合上文弄清本轮要解决什么。缺少会改变结果的条件时，先问最关键的一两项，等对方补充后再查目录或派单。只说目的地想找产品，先问出发地和大致日期，再按需了解同行人、预算或偏好。已知的不重复问，条件够用或明确想先泛看就直接办。',

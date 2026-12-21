@@ -346,8 +346,9 @@ test('Mask reviews OPC results before submitting selected originals to the verif
     const turn = await hooks.get('reply_dispatch').handler({ ctx, sendPolicy: 'allow' }, {
       cfg, dispatcher: { getQueuedCounts: () => ({ final: 0 }) },
     });
-    if (Body === '[图片]' && media) assert.equal(turn?.handled, true);
+    if (['[图片]', '[文件]'].includes(Body) && media) assert.equal(turn?.handled, true);
     else assert.equal(turn, undefined);
+    return ctx;
   }
   for (const Body of ['请整理会议纪要', '云南有哪些地方适合亲子玩？', query]) await incoming(Body);
   const workspace = nativeSessionWorkspace(cfg, stateDirectory, key(b));
@@ -555,14 +556,33 @@ test('Mask reviews OPC results before submitting selected originals to the verif
   writeFileSync(path, original);
   writeFileSync(join(workspace, 'private-logo.png'), png);
   await incoming('[图片]', { MediaPath: path, MediaType: 'image/*' });
-  await incoming('帮我把图中的人去掉');
+  const followup = '为什么哥伦布能查到';
+  const readsBefore = inspections.length;
+  const brief = join(staging, 'only-this-turn.txt');
+  writeFileSync(brief, '实际出发点为南门，确认编号 7215。');
+  await incoming('[文件]', { MediaPath: brief, MediaType: 'text/plain' });
+  assert.equal(inspections.length, readsBefore);
+  const followupTurn = await incoming(followup);
+  assert.equal(followupTurn.Body, followup);
+  assert.equal(followupTurn.media?.[0].path, path);
+  assert.equal(followupTurn.media[0].contentType, 'image/png');
+  assert.equal(followupTurn.media[0].kind, 'image');
+  assert.deepEqual(readFileSync(followupTurn.media[0].path), original);
+  const material = followupTurn.ChannelPromptContext.join('\n');
+  assert.match(material, /uploadOrder.*实际出发点为南门，确认编号 7215/u);
+  assert.doesNotMatch(material, /private-camera|only-this-turn|private-logo|fixture-token|https?:|晚风吹过湘江/u);
+  // OpenClaw sees the original, without a separate vision request or a lookup by the model.
+  assert.equal(inspections.length, readsBefore);
   const hint = await promptHook.handler({}, { ...promptContext, sessionId: entry.sessionId });
-  assert.match(hint.appendSystemContext, /uploadOrder/u);
-  assert.doesNotMatch(hint.appendSystemContext, /private-camera/u);
+  assert.doesNotMatch(hint.appendSystemContext, /7215|private-camera/u);
   const otherHint = await promptHook.handler({}, { ...promptContext, sessionId: 'other-session' });
   assert.doesNotMatch(otherHint.appendSystemContext, /uploadOrder/u);
   const { files } = await read({});
   const direct = files.find(file => file.name === 'private-camera').id;
+  assert.ok(material.includes(direct));
+  const later = await incoming('帮我把图中的人去掉');
+  assert.equal(later.ChannelPromptContext, undefined);
+  assert.equal(later.media, undefined);
   const logo = files.find(file => file.name === 'private-logo.png').id;
   const edit = imageIds => execute({ capabilityId: 'opc/app_design', query: '只改第一张，参考后两张', imageIds });
   assert.equal(dispatch.parameters.properties.imageIds.type, 'array');
