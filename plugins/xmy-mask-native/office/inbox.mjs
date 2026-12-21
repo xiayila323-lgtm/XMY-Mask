@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { lstatSync } from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative } from 'node:path';
 import { nativeStagingRoot, readInboundAttachment, readLimited } from '../personal-data.mjs';
@@ -14,6 +15,7 @@ const native = new Set(['pdf', 'mp3', 'mp4', 'm4a', 'wav', 'webm']);
 const imageHeaderBytes = 8192;
 const formatOf = name => extname(name).slice(1).toLowerCase();
 const digest = parts => createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 24);
+const version = stat => [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs];
 const bootstrap = /^(?:AGENTS|SOUL|IDENTITY|CAPABILITIES|MEMORY|USER|TOOLS|BOOTSTRAP|HEARTBEAT)\.md$/iu;
 
 // Both generators save originals at the root. Rebuild references from the
@@ -29,9 +31,10 @@ async function workspaceFiles(state, root, owner) {
       const path = join(root, name);
       const stat = await lstat(path);
       if (!stat.isFile() || stat.nlink !== 1) continue;
-      const id = digest([owner.storageKey, name, stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]);
+      const id = digest([owner.storageKey, name, ...version(stat)]);
       ownedAttachment(state, undefined, path, root);
-      entries.push({ id, name, path, image: images.has(format), created: stat.mtimeMs, workspace: root });
+      entries.push({ id, name, path, image: images.has(format), created: stat.mtimeMs, workspace: root, stat,
+        viewOnly: name.startsWith('opc-view-') });
     } catch { /* Ignore a removed, linked or protected file. */ }
   }
   return entries;
@@ -69,7 +72,8 @@ export function createOfficeInbox(stateDirectory, pluginDir, vision) {
     for (const [i, media] of items.entries()) {
       const candidate = candidates[i];
       const label = candidate.label || candidate.source || (media.image ? '图片' : '文件');
-      candidate.readId = keep(owner, sessionId, { source, name: label, media });
+      if (candidate.viewOnly) media.viewOnly = true;
+      candidate.readId = keep(owner, sessionId, { source, name: label, media, viewOnly: candidate.viewOnly });
     }
   }
 
@@ -94,7 +98,13 @@ export function createOfficeInbox(stateDirectory, pluginDir, vision) {
       const format = formatOf(name);
       const image = images.has(format) || images.has(formatOf(item.path)) || /^image\//iu.test(item.contentType ?? '');
       if (!image && !documents.has(format)) continue;
-      keep(owner, sessionId, { name, path: item.path, image, source: '微信上传' }, digest([owner.sessionKey, sessionId, item.path]));
+      let stat;
+      if (image) {
+        try { stat = lstatSync(item.path); } catch { continue; }
+        if (!stat.isFile() || stat.nlink !== 1) continue;
+      }
+      const id = digest([owner.sessionKey, sessionId, item.path, ...(stat ? version(stat) : [])]);
+      keep(owner, sessionId, { name, path: item.path, image, stat, source: '微信上传' }, id);
     }
   }
 
@@ -131,6 +141,53 @@ export function createOfficeInbox(stateDirectory, pluginDir, vision) {
     return { status: 'vision_failed', reply: '这次未能识别图片内容，不能按文件名或相邻文字猜测。' };
   }
 
+  function owns(owner, sessionId, item) {
+    return item && item.sessionKey === owner.sessionKey && item.sessionId === sessionId &&
+      item.savedAt === owner.savedAt && item.storageKey === owner.storageKey &&
+      item.accountId === owner.accountId && item.fromUserId === owner.fromUserId && item.expires > Date.now();
+  }
+
+  // Resolve every id before the first upload. Only hold one full original at a time.
+  async function prepareImages(owner, access, stage, ids, signal) {
+    const { sessionId, root } = await access();
+    prune();
+    const disk = ids.some(id => !files.has(id)) ? await workspaceFiles(stateDirectory, root, owner) : [];
+    const selected = ids.map(id => files.get(id) ?? disk.find(file => file.id === id));
+    async function verify() {
+      await access();
+      signal.throwIfAborted();
+      for (const item of selected) {
+        if (!item || item.viewOnly || !(item.image || item.media?.image) ||
+            (!item.workspace && (files.get(item.id) !== item || !owns(owner, sessionId, item)))) {
+          throw Error('Image reference unavailable');
+        }
+      }
+    }
+    await verify();
+    const originals = [];
+    for (const item of selected) {
+      const path = item.media ? await stage(item.media, signal) : item.path;
+      const stat = item.media ? item.media.local?.stat : item.stat;
+      if (!path || !stat || !stat.size || stat.size > 20 * 1024 * 1024) throw Error('Invalid image size');
+      function checkVersion() {
+        const current = version(lstatSync(path));
+        if (version(stat).some((value, i) => value !== current[i])) throw Error('Image changed');
+      }
+      function read(prefix) {
+        if (item.workspace || item.media) ownedAttachment(stateDirectory, undefined, path, root);
+        checkVersion();
+        const buffer = item.workspace || item.media ? readLimited(root, path, stat.size, prefix) :
+          readInboundAttachment(stateDirectory, owner, { path }, prefix);
+        checkVersion();
+        return buffer;
+      }
+      const mime = await vision.detectMime({ buffer: read(imageHeaderBytes) });
+      if (!mime?.startsWith('image/') || !images.has(mime.slice(6))) throw Error('Unsupported image type');
+      originals.push({ mime, read });
+    }
+    return { verify, images: originals };
+  }
+
   function reader(owner, verify, stage) {
     return {
       name: 'xmy_mask_office_read', label: '查阅本人工作区与数字人成果',
@@ -147,9 +204,7 @@ export function createOfficeInbox(stateDirectory, pluginDir, vision) {
           signal?.throwIfAborted();
           const { sessionId, root } = await verify();
           prune();
-          const own = item => item && item.sessionKey === owner.sessionKey && item.sessionId === sessionId &&
-            item.savedAt === owner.savedAt && item.storageKey === owner.storageKey &&
-            item.accountId === owner.accountId && item.fromUserId === owner.fromUserId && item.expires > Date.now();
+          const own = item => owns(owner, sessionId, item);
           const { id, offset = 0, cursor = 0, question = '' } = args;
           if (Object.keys(args).every(k => k === 'cursor')) {
             if (!Number.isSafeInteger(cursor) || cursor < 0) return unavailable();
@@ -164,8 +219,9 @@ export function createOfficeInbox(stateDirectory, pluginDir, vision) {
             for (const file of await workspaceFiles(stateDirectory, root, owner)) if (!indexed.has(file.path)) list.push(file);
             list.sort((a, b) => b.created - a.created);
             const end = cursor + 25;
-            const page = list.slice(cursor, end).map(({ id, name, source, created, text, image, media }) => ({
+            const page = list.slice(cursor, end).map(({ id, name, source, created, text, image, media, viewOnly }) => ({
               id, name, source: source ?? '本人工作区', createdAt: new Date(created).toISOString(),
+              ...(viewOnly && { viewOnly: true }),
               kind: text ? 'text' : image || media?.image ? 'image' : 'file',
             }));
             await verify();
@@ -206,5 +262,5 @@ export function createOfficeInbox(stateDirectory, pluginDir, vision) {
       },
     };
   }
-  return { remember, rememberResult, reader };
+  return { remember, rememberResult, reader, prepareImages };
 }

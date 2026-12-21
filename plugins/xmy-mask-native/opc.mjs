@@ -13,6 +13,8 @@ export const opcNotices = {
   provider_unauthorized: '数字人服务登录未通过，请核对后台账号或验证码。',
   forbidden: '后台未授权这次数字人调用。',
   unavailable: '数字人调用失败，暂时无法确认结果。',
+  image_unavailable: '未取得本次要用的图片原件。请核对本人会话里的图片，最多 9 张，每张不超过 20 MB。未派单。',
+  image_upload_failed: '原图未能全部上传，已停止派单，没有改用文字重画。',
   timeout: '数字人响应超时，尚未确认结果。为避免重复执行，没有自动重发。',
   empty: '数字人没有返回可交付的内容，无法确认查询结果。',
   cancelled: '本次数字人任务已结束。',
@@ -98,9 +100,10 @@ export function createOpcClient({ origin, companyId }, readToken, fetchImpl = (.
 
   async function request(path, options, assertCurrent) {
     const initial = currentToken();
-    const send = credential => {
+    const send = async credential => {
       options.signal.throwIfAborted();
-      assertCurrent?.();
+      await assertCurrent?.();
+      options.signal.throwIfAborted();
       return fetchImpl(origin + '/api/v1/studio/' + path, {
         ...options, redirect: 'error',
         headers: { ...options.headers, 'X-OPC-Company-ID': companyId, Authorization: 'Bearer ' + credential },
@@ -159,7 +162,33 @@ export function createOpcClient({ origin, companyId }, readToken, fetchImpl = (.
     finally { if (running.get(id) === turn) running.delete(id); }
   }
 
-  async function run(id, query, requestId, { signal, sessionKey, assertCurrent }) {
+  async function upload(image, index, stop, verify) {
+    await verify();
+    const body = image.read();
+    const name = 'image-' + (index + 1) + '.' + image.mime.slice(6).replace(/^jpeg$/, 'jpg');
+    const params = new URLSearchParams({
+      file_name: name, file_size: body.length, mime_type: image.mime, purpose: 'chat-attachment',
+    });
+    const signal = AbortSignal.any([stop, AbortSignal.timeout(45_000)]);
+    const { response, status } = await request('uploads/media?' + params, {
+      method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body, signal,
+    }, verify);
+    if (!response) return { action: status === 'unavailable' ? 'image_upload_failed' : status };
+    const { media } = await response.json();
+    function safeUrl(value) {
+      const url = typeof value === 'string' && URL.parse(value);
+      return url && url.protocol === 'https:' && !url.username && !url.password ? value : '';
+    }
+    const content = safeUrl(media?.url);
+    if (!content || (media.size && Number(media.size) !== body.length)) return { action: 'image_upload_failed' };
+    return {
+      name, mime_type: image.mime, size: body.length, content,
+      preview_url: safeUrl(media.preview_url), thumb_url: safeUrl(media.thumb_url),
+      width: Number(media.width) || 0, height: Number(media.height) || 0, duration: 0, recognition_text: '',
+    };
+  }
+
+  async function run(id, query, requestId, { signal, sessionKey, assertCurrent, prepareImages }) {
     signal?.throwIfAborted();
     assertCurrent?.();
     const timeout = new AbortController();
@@ -176,8 +205,26 @@ export function createOpcClient({ origin, companyId }, readToken, fetchImpl = (.
     }, totalMs).unref();
     onProgress();
     const fresh = owners.get(id) !== sessionKey;
-    owners.delete(id);
     try {
+      const body = { app_id: id.slice(prefix.length), message: query };
+      let verify = assertCurrent;
+      if (prepareImages) {
+        timeoutPhase = 'images';
+        const input = await waitFor(prepareImages(stop), stop);
+        if (!input.images.length) return { action: 'image_unavailable' };
+        verify = input.verify;
+        timeoutPhase = 'upload';
+        body.attachments = [];
+        for (const [index, image] of input.images.entries()) {
+          const attachment = await waitFor(upload(image, index, stop, verify), stop);
+          if (attachment.action) return attachment;
+          body.attachments.push(attachment);
+          onProgress();
+        }
+        await verify();
+        timeoutPhase = 'connect';
+      }
+      owners.delete(id);
       const { status, response } = await waitFor(request('chat/stream', {
         method: 'POST', signal: stop,
         headers: {
@@ -185,8 +232,8 @@ export function createOpcClient({ origin, companyId }, readToken, fetchImpl = (.
           'Content-Type': 'application/json', Accept: 'text/event-stream',
           ...(fresh ? { 'X-OPC-Fresh-Context': 'true' } : {}),
         },
-        body: JSON.stringify({ app_id: id.slice(prefix.length), message: query }),
-      }, assertCurrent), stop);
+        body: JSON.stringify(body),
+      }, verify), stop);
       stop.throwIfAborted();
       if (!response) return { action: status };
       if (!response.body || !/^text\/event-stream(?:\s*;|$)/iu.test(response.headers.get('content-type') ?? '')) {
@@ -195,13 +242,15 @@ export function createOpcClient({ origin, companyId }, readToken, fetchImpl = (.
       }
       timeoutPhase = 'idle';
       onProgress();
-      const result = await readOpcResult(response.body, { signal: stop, onProgress });
+      const result = await readOpcResult(response.body, { signal: stop, onProgress, inputs: body.attachments });
       stop.throwIfAborted();
       assertCurrent?.();
       if (result.action === 'completed' || result.action === 'needs_input') owners.set(id, sessionKey);
       return result;
     } catch (error) {
       signal?.throwIfAborted();
+      if (timeoutPhase === 'images') return { action: 'image_unavailable' };
+      if (timeoutPhase === 'upload') return { action: 'image_upload_failed' };
       if (timeout.signal.aborted || error?.name === 'TimeoutError' || networkTimeouts.has(error?.cause?.code ?? error?.code)) {
         return { action: 'timeout', timeoutPhase };
       }

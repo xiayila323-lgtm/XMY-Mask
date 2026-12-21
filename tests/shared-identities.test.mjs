@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runOffice } from '../plugins/xmy-mask-native/office/tool.mjs';
+import { nativeStagingRoot } from '../plugins/xmy-mask-native/personal-data.mjs';
 import maskPlugin from '../plugins/xmy-mask-native/index.mjs';
 import { nativeSessionWorkspace } from '../plugins/xmy-mask-native/weixin/managed-turn.mjs';
 import { createSharedWechatResolver, sharedWechatManagesAccount } from '../plugins/xmy-mask-native/weixin/shared-identities.mjs';
@@ -203,6 +204,7 @@ test('Mask reviews OPC results before submitting selected originals to the verif
     { id: 'app_tours', name: '旅行助手', mode: 'workflow', is_virtual_human: true, description: '查询可订旅游产品' },
     { id: 'app_copy', name: '旅行助手', mode: 'agent', is_virtual_human: true, description: '撰写旅行文案', prompt: 'private-instructions' },
     { id: 'app_internal', name: '内部工作流', mode: 'workflow', is_virtual_human: false },
+    { id: 'app_design', name: '设计师 达纷奇', mode: 'workflow', is_virtual_human: true, description: '参考图片修图' },
   ];
   const requests = [];
   const calls = [];
@@ -213,6 +215,8 @@ test('Mask reviews OPC results before submitting selected originals to the verif
   const question = '小朋友几岁？';
   const guide = '哥伦布数字员工 · 使用指南\n请填写出发地、目的地、人数、人均预算。';
   const sources = ['https://poster.example.invalid/a.png', 'https://poster.example.invalid/b.png', 'https://poster.example.invalid/c.png'];
+  const uploads = [];
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     const { origin, pathname } = new URL(url);
     requests.push(pathname);
@@ -224,6 +228,18 @@ test('Mask reviews OPC results before submitting selected originals to the verif
       assert.equal(init.method ?? 'GET', 'GET');
       return Response.json(apps);
     }
+    if (pathname === '/api/v1/studio/uploads/media') {
+      const i = uploads.push(Buffer.from(init.body));
+      const name = 'image-' + i + '.png', size = init.body.length;
+      assert.equal(init.method, 'POST');
+      assert.equal(headers.get('content-type'), 'application/octet-stream');
+      assert.deepEqual(Object.fromEntries(new URL(url).searchParams), {
+        file_name: name, file_size: String(size), mime_type: 'image/png', purpose: 'chat-attachment',
+      });
+      const base = 'https://uploads.example.invalid/' + i + '/';
+      return Response.json({ media: { name, size, mime_type: 'image/png', width: 1, height: 1,
+        url: base + 'original', preview_url: base + 'preview', thumb_url: base + 'thumb' } }, { status: 201 });
+    }
     assert.equal(pathname, '/api/v1/studio/chat/stream');
     assert.equal(init.method, 'POST');
     const body = JSON.parse(init.body);
@@ -232,7 +248,11 @@ test('Mask reviews OPC results before submitting selected originals to the verif
       const pending = 'event: workflow_pending_input\ndata: ' + JSON.stringify({ question }) + '\n\n';
       return new Response(pending + 'event: done\ndata: {"ok":true}\n\n', { headers: { 'content-type': 'text/event-stream' } });
     }
-    const content = body.message === '冲突海报' ? { display_messages: [
+    const content = body.attachments ? {
+      content: '改好了。' + body.attachments[0].content + '?signature=new',
+      media: [body.attachments[0].content + '?signature=new', body.attachments[1].thumb_url, body.attachments[2].preview_url, sources[2]]
+        .map(url => ({ type: 'image', url })),
+    } : body.message === '冲突海报' ? { display_messages: [
       { content: '第一团', media: [{ type: 'image', url: sources[0] }] },
       { content: '第二团', media: [{ type: 'image', url: sources[0] }] },
     ] } : body.message === '给我活动策划' ? {
@@ -264,7 +284,8 @@ test('Mask reviews OPC results before submitting selected originals to the verif
     config: cfg, pluginConfig,
     runtime: {
       state: { resolveStateDir: () => stateDirectory },
-      media: { detectMime: async ({ buffer }) => sources.includes(buffer.toString()) ? 'image/png' : undefined },
+      media: { detectMime: async ({ buffer }) =>
+        buffer.subarray(0, png.length).equals(png) || sources.includes(buffer.toString()) ? 'image/png' : undefined },
       mediaUnderstanding: { async describeImageFile({ filePath, prompt, mime }) {
         inspections.push({ original: readFileSync(filePath, 'utf8'), prompt, mime });
         return { text: '海报上的团期为周六' };
@@ -309,13 +330,14 @@ test('Mask reviews OPC results before submitting selected originals to the verif
   // The native hook prepares the owner workspace. The model decides whether to call a tool.
   assert.equal(hooks.get('agent:bootstrap').options.name, 'xmy-mask-wechat-public-role');
   const query = '我想要陕西的旅游海报产品';
-  for (const Body of ['请整理会议纪要', '云南有哪些地方适合亲子玩？', query]) {
+  async function incoming(Body, media) {
     const ctx = {
       AccountId: b.accountId, From: b.fromUserId, To: b.fromUserId, OriginatingTo: b.fromUserId,
-      OriginatingChannel: channelId, Provider: channelId, ChatType: 'direct', SessionKey: key(b), Body,
+      OriginatingChannel: channelId, Provider: channelId, ChatType: 'direct', SessionKey: key(b), Body, ...media,
     };
     assert.equal(await hooks.get('reply_dispatch').handler({ ctx, sendPolicy: 'allow' }, { cfg }), undefined);
   }
+  for (const Body of ['请整理会议纪要', '云南有哪些地方适合亲子玩？', query]) await incoming(Body);
   const workspace = nativeSessionWorkspace(cfg, stateDirectory, key(b));
   assert.equal(entry.spawnedCwd, workspace);
   assert.equal(entry.sessionRoot, workspace);
@@ -361,7 +383,7 @@ test('Mask reviews OPC results before submitting selected originals to the verif
   assert.doesNotMatch(catalogText, /private-instructions|fixture-token/u);
   const capabilities = JSON.parse(catalogText).capabilities;
   assert.deepEqual(requests, ['/api/v1/studio/apps']);
-  assert.deepEqual(capabilities.map(capability => capability.id).sort(), ['opc/app_copy', 'opc/app_tours']);
+  assert.deepEqual(capabilities.map(capability => capability.id).sort(), ['opc/app_copy', 'opc/app_design', 'opc/app_tours']);
   for (const app of apps.filter(item => item.is_virtual_human)) {
     const capability = capabilities.find(item => item.id === 'opc/' + app.id);
     assert.ok(capability.name.includes(app.name));
@@ -495,6 +517,41 @@ test('Mask reviews OPC results before submitting selected originals to the verif
   assert.equal(photo.text, '海报上的团期为周六');
   assert.doesNotMatch(JSON.stringify(photo), /https:|opc-.*png|fixture-token/u);
   assert.equal(delivery.length, 2);
+
+  // Direct WeChat original, a previously reviewed OPC original and a local reference, in that order.
+  delivery.length = 0;
+  const staging = nativeStagingRoot(stateDirectory, b.accountId);
+  mkdirSync(staging, { recursive: true });
+  const original = Buffer.concat([png, Buffer.alloc(16384)]);
+  const path = join(staging, 'private-camera');
+  writeFileSync(path, original);
+  writeFileSync(join(workspace, 'private-logo.png'), png);
+  await incoming('[图片]', { MediaPath: path, MediaType: 'image/*' });
+  const { files } = await read({});
+  const direct = files.find(file => file.name === 'private-camera').id;
+  const logo = files.find(file => file.name === 'private-logo.png').id;
+  const edit = imageIds => execute({ capabilityId: 'opc/app_design', query: '只改第一张，参考后两张', imageIds });
+  assert.equal(dispatch.parameters.properties.imageIds.type, 'array');
+  const edited = await edit([direct, matching.candidates[1].readId, logo]);
+  assert.deepEqual(uploads, [original, Buffer.from(sources[1]), png]);
+  assert.deepEqual(calls.at(-1).attachments.map(img => img.content),
+    [1, 2, 3].map(i => 'https://uploads.example.invalid/' + i + '/original'));
+  assert.doesNotMatch(JSON.stringify(calls.at(-1)), /private-camera|private-logo|openclaw-weixin|fixture-token/u);
+  assert.equal(edited.sourceText, '改好了。');
+  assert.doesNotMatch(JSON.stringify(edited), /uploads\.example|https?:/u);
+  assert.equal(edited.candidates.length, 1);
+  assert.deepEqual(delivery, []);
+  assert.equal((await select(edited.batch, [1])).mediaSubmitted, 1);
+  assert.deepEqual(delivery.map(file => readFileSync(file.mediaUrl, 'utf8')), [sources[2]]);
+
+  const sent = calls.length;
+  for (const id of ['unknown', path, sources[1], doc.readId, ambiguous.candidates[0].readId]) {
+    assert.equal((await edit([direct, id])).action, 'image_unavailable');
+  }
+  writeFileSync(path, png);
+  assert.equal((await edit([direct])).action, 'image_unavailable');
+  assert.equal(uploads.length, 3);
+  assert.equal(calls.length, sent);
 
   // A session lookup failure should never turn a completed paid task into a failed dispatch.
   entry.sessionRoot = undefined;

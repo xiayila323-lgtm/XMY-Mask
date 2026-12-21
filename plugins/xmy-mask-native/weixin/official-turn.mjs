@@ -134,6 +134,12 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
       stageOpc(item, access, () => { signal?.throwIfAborted(); assertCurrent(); }, signal))];
   }
 
+  function prepareImages(ids, owner, context, assertCurrent, signal) {
+    const access = workspaceAccess(owner, context, assertCurrent);
+    const stage = item => stageOpc(item, access, () => { signal.throwIfAborted(); assertCurrent(); }, signal);
+    return inbox.prepareImages(owner, access, stage, ids, signal);
+  }
+
   async function rememberResult(result, owner, context, assertCurrent) {
     try {
       const { sessionId } = await workspaceAccess(owner, context, assertCurrent)();
@@ -166,7 +172,7 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
           phase = 'save';
           const { root } = await access(true);
           check();
-          const path = join(root, 'opc-' + randomUUID() + extension);
+          const path = join(root, (item.viewOnly ? 'opc-view-' : 'opc-') + randomUUID() + extension);
           await writeFile(path, buffer, { flag: 'wx', mode: 0o600, signal });
           item.local = { path, stat: await lstat(path) };
           delete item.url;
@@ -446,5 +452,5 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     catch { logException(report, 'workbench-message', 'Could not record WeChat reply'); }
   }
 
-  return { reply, restoreWorkspace, resumeWorkspace, memoryOwner, officeTools, rememberResult, deliverOpcMedia, modelOutput, normalizeReplyMedia, sending, sent };
+  return { reply, restoreWorkspace, resumeWorkspace, memoryOwner, officeTools, prepareImages, rememberResult, deliverOpcMedia, modelOutput, normalizeReplyMedia, sending, sent };
 }

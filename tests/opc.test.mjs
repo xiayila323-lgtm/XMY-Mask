@@ -80,6 +80,68 @@ test('no second execution on a broken stream, forbidden request or service failu
   }
 });
 
+test('OPC cannot dispatch a partial image set, an unverified original or a stale request', async () => {
+  for (const scenario of ['503', 'missing', 'wrong-size', 'stale', 'cancel', 'denied']) {
+    const controller = new AbortController();
+    const events = [];
+    let current = true;
+    const client = createOpcClient(server, () => 'token', async url => {
+      if (url.endsWith('/apps')) return Response.json(apps);
+      if (!url.includes('/uploads/media?')) { events.push('chat'); return stream(); }
+      events.push('upload');
+      const media = { url: 'https://media.invalid/' + events.length };
+      if (events.length === 3) {
+        if (scenario === '503') return fail(503);
+        if (scenario === 'missing') return Response.json({ media: { preview_url: media.url } });
+        if (scenario === 'wrong-size') media.size = 1234;
+        if (scenario === 'stale') current = false;
+        if (scenario === 'cancel') controller.abort();
+      }
+      return Response.json({ media }, { status: 201 });
+    });
+    const request = client.dispatch(scenario === 'denied' ? 'opc/missing' : 'opc/design', '参考第二张改第一张', 'edit', {
+      sessionKey: 'one', signal: controller.signal,
+      prepareImages() {
+        events.push('read');
+        return {
+          verify() { if (!current) throw Error('stale'); },
+          images: [1, 2].map(i => ({ mime: 'image/png', read: () => Buffer.from([i]) })),
+        };
+      },
+    });
+    if (scenario === 'cancel') await assert.rejects(request, { name: 'AbortError' });
+    else assert.deepEqual(await request, { action: scenario === 'denied' ? 'denied' : 'image_upload_failed' });
+    assert.deepEqual(events, scenario === 'denied' ? [] : ['read', 'upload', 'upload']);
+  }
+});
+
+test('OPC revalidates ownership on upload login renewal and never offers an echoed input as a result', async () => {
+  for (const stale of [false, true]) {
+    const calls = [];
+    let renewed = false;
+    const client = createOpcClient(server, () => 'old', async (url, options) => {
+      if (url.endsWith('/apps')) return Response.json(apps);
+      if (url.endsWith('/demo-config')) return Response.json(demo);
+      if (url.endsWith('/login')) { renewed = true; return Response.json(login); }
+      if (url.includes('/uploads/media?')) {
+        calls.push(options.headers.Authorization);
+        return renewed ? Response.json({ media: { url: 'https://media.invalid/source' } }) : fail(401);
+      }
+      calls.push('chat');
+      return new Response('event: done\ndata: {"ok":true,"media":[{"type":"image","url":"https://media.invalid/source"}]}\n\n',
+        { headers: { 'content-type': 'text/event-stream' } });
+    });
+    const result = await client.dispatch('opc/design', '修图', 'edit', { sessionKey: 'wx',
+      prepareImages: () => ({
+        images: [{ mime: 'image/png', read: () => Buffer.from('fixture') }],
+        verify() { if (stale && renewed) throw Error('owner changed'); },
+      }),
+    });
+    assert.deepEqual(calls, stale ? ['Bearer old'] : ['Bearer old', 'Bearer renewed', 'chat']);
+    assert.deepEqual(result, { action: stale ? 'image_upload_failed' : 'empty' });
+  }
+});
+
 test('one test-app conversation runs in order and starts fresh when the WeChat owner changes', async () => {
   const fresh = [], first = Promise.withResolvers(), release = Promise.withResolvers();
   const client = createOpcClient(server, () => 'token', async (url, options) => {

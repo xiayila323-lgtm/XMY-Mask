@@ -891,6 +891,54 @@ test('direct, quoted and named WeChat images can be inspected on demand without 
   assert.equal(f.replies.size, 0);
 });
 
+test('OPC input resolves only this WeChat owner and session, even without image understanding', async t => {
+  const f = fixture(undefined, { vision: { detectMime } });
+  t.after(() => rmSync(f.state, { recursive: true, force: true }));
+  const staging = nativeStagingRoot(f.state, 'one');
+  mkdirSync(staging, { recursive: true });
+  const path = join(staging, 'quoted');
+  const original = Buffer.concat([png, Buffer.alloc(16384)]);
+  writeFileSync(path, original);
+  await f.incoming('one', { MediaPaths: [path], MediaTypes: ['image/*'] });
+  await f.incoming('two');
+  const a = office(f, 'one'), b = office(f, 'two');
+  const root = f.saved.get(a.context.sessionKey).sessionRoot;
+  writeFileSync(join(root, 'sample.png'), png);
+  const list = (await a.read({})).files;
+  const ids = ['quoted', 'sample.png'].map(name => list.find(file => file.name === name).id);
+  const prepare = ({ context }, ids) => f.hooks.prepareImages(ids, f.hooks.memoryOwner(context),
+    context, () => {}, new AbortController().signal);
+  for (const id of ids) await assert.rejects(prepare(b, [id]));
+  await assert.rejects(prepare(a, [path]));
+  const input = await prepare(a, ids);
+  assert.deepEqual(input.images.map(file => file.read()), [original, png]);
+  writeFileSync(path, png);
+  assert.throws(() => input.images[0].read());
+  await assert.rejects(prepare(a, ids));
+  f.saved.get(a.context.sessionKey).sessionId = 'next-session';
+  await assert.rejects(input.verify());
+  assert.equal(f.replies.size, 0);
+});
+
+test('a view-only OPC image remains view-only when the workspace index is rebuilt', async t => {
+  const f = fixture(undefined, { vision: { detectMime }, opc: {
+    async readMedia() { return { buffer: png, contentType: 'image/png' }; },
+  } });
+  t.after(() => rmSync(f.state, { recursive: true, force: true }));
+  await f.incoming('one');
+  const a = office(f, 'one');
+  const owner = f.hooks.memoryOwner(a.context);
+  const candidates = [{ viewOnly: true }];
+  const items = [{ url: 'https://docs.example.invalid/sheet', image: true }];
+  await f.hooks.rememberResult({ items, candidates }, owner, a.context, () => {});
+  await a.read({ id: candidates[0].readId });
+  f.saved.get(a.context.sessionKey).sessionId = a.context.sessionId = 'next-session';
+  const [, reader] = f.hooks.officeTools(owner, a.context, () => {});
+  const { files: [file] } = JSON.parse((await reader.execute('list', {})).content[0].text);
+  assert.equal(file.viewOnly, true);
+  await assert.rejects(f.hooks.prepareImages([file.id], owner, a.context, () => {}, new AbortController().signal));
+});
+
 test('workspace pictures never return invented details on missing vision, provider failure or session change', async t => {
   let calls = 0;
   const f = fixture(undefined, { vision: { detectMime, async describeImageFile() {

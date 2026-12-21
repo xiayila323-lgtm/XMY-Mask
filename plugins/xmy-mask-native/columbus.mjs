@@ -161,7 +161,7 @@ function mergedText({ content, deltas }) {
   return content + deltas;
 }
 
-export async function readOpcResult(body, { signal, onProgress } = {}) {
+export async function readOpcResult(body, { signal, onProgress, inputs } = {}) {
   const messages = new Map();
   const workflowFinals = new Map();
   const hiddenMessages = new Set();
@@ -287,19 +287,39 @@ export async function readOpcResult(body, { signal, onProgress } = {}) {
   }
   const mediaUrls = [];
   const files = [];
-  const reply = sections.join('\n\n');
+  // OPC can echo uploaded originals and previews alongside the actual edit.
+  function resource(value) {
+    const url = URL.parse(value);
+    if (!url) return;
+    url.hash = '';
+    for (const key of [...url.searchParams.keys()]) {
+      if (/^(?:sign|signature|token|expires|ossaccesskeyid|x-(?:oss|amz|cos)-.*)$/iu.test(key)) url.searchParams.delete(key);
+    }
+    url.searchParams.sort();
+    return url.href;
+  }
+  const references = inputs && new Set(inputs.flatMap(item => [item.content, item.preview_url, item.thumb_url])
+    .filter(Boolean).map(resource));
+  function withoutInputs(text) {
+    if (!references || !text) return text;
+    return text.replace(/https?:\/\/[^\s<>"'，。！？；）：】)]+/giu,
+      link => references.has(resource(link)) ? '' : link).trim();
+  }
+  const reply = withoutInputs(sections.join('\n\n'));
   const mediaHints = new Map();
   const viewOnly = [];
   for (const [url, { file, label, source, ambiguous }] of media) {
+    if (references?.has(resource(url))) continue;
     if (ambiguous) {
       viewOnly.push(typeof file === 'string' ? { url, image: true } : file);
       continue;
     }
     (typeof file === 'string' ? mediaUrls : files).push(file);
     const group = source && source !== reply && reply.includes(source) ? source : undefined;
-    if (label || group) mediaHints.set(url, { ...(label && { label }), ...(group && { source: group }) });
+    if (label || group) mediaHints.set(url, { ...(label && { label: withoutInputs(label) }), ...(group && { source: withoutInputs(group) }) });
   }
-  const action = done.finished ? 'cancelled' : questions.size ? 'needs_input' : (reply || media.size) ? 'completed' : 'empty';
+  const action = done.finished ? 'cancelled' : questions.size ? 'needs_input' :
+    (reply || mediaUrls.length || files.length || viewOnly.length) ? 'completed' : 'empty';
   return { action, ...(reply && { reply }), ...(mediaUrls.length && { mediaUrls }), ...(files.length && { files }),
     ...(mediaHints.size && { mediaHints }), ...(viewOnly.length && { viewOnly }) };
 }

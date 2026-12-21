@@ -42,6 +42,8 @@ Mask 结合当前对话判断主理人的需求。缺少会影响结果的条件
 - 保留现有配置名 `columbus`，所有 OPC 数字人共用此处的服务地址和公司编号。优先读取 Gateway 状态目录 `.env` 中的 `XMY_MASK_OPC_TOKEN`，该字段不存在时读取进程环境。手动轮换会替代内存中的登录状态。
 - 仅在 [OPC 测试环境](https://testserver-opc.xmy.club/) 允许演示登录且无需验证码时，凭证缺失或请求被 HTTP 401 拒绝会读取 `GET /api/v1/auth/demo-config`，通过同站 `POST /api/v1/auth/login` 登录并校验公司编号。新令牌只留在进程内。并发登录合并，已被拒绝的请求最多重发一次。403、超时及流中断不重发。用户不需要向微信提供密码。
 - `GET /api/v1/studio/apps` 的数字人标记为 `is_virtual_human: true`。目录缓存 60 秒，区分同名条目。能力 ID 为 `opc/<应用ID>`，调用时核对目录并把实际应用 ID 与该项 `query` 提交至 `POST /api/v1/studio/chat/stream`。追踪请求号不具备防重复执行的语义。
+- 修图或带参考图时，`xmy_mask_dispatch` 额外接收有序的 `imageIds`，取本人 `xmy_mask_office_read` 返回的图片 id 或可交付候选的 readId。沿用 OPC 客户端上限，1 至 9 张，每张最多 20 MiB。普通文字派单省略该字段，不会自动附带微信图片。
+- 校验会话、文件来源、版本和图片类型后，按顺序调用 `POST /api/v1/studio/uploads/media?file_name=image-1.png&file_size=...&mime_type=image%2Fpng&purpose=chat-attachment`。复用 OPC 登录和公司头，`Content-Type: application/octet-stream`，请求体为收到的文件原始字节，不转码。全部成功才向 `chat/stream` 增加 `attachments`，每项的 `content` 使用上传返回的 `media.url`。处理成图时排除原图和预览地址。某张上传失败时不派单，先前上传的附件可能保留在 OPC。不要使用私人照片做共享测试账号的联调。
 - SSE 收到 `done` 后按消息合并最终摘要、明确的工作流最终输出或普通智能体正文。工具将可见资料和追问通过 `sourceText` 交给 Mask。模型核对每项产品及其价格、团期和适用条件，按实际结果组织最终回复。`needs_input` 结合上文补问关键缺项。只有使用指南、调用失败和明确无匹配需分开处理。
 - `xmy_mask_dispatch` 通过 `candidates` 提供附件的类型、标题和同组正文摘录。登记成功时每项带 `readId`。有可发送的候选时才返回 `batch` 以及对应的 `index`。产品归属冲突或需要补充信息的附件标记为 `viewOnly`，只供核对，不进入发送批次。
 - 所有数字人共用 `xmy_mask_office_read`。传入 `{"id":"<readId>"}` 可查看原件。空参列出本人近期的正文、候选和工作区文件，用 `cursor` 接续 `nextCursor`，用 `offset` 接续正文的 `nextOffset`。PDF 等返回 `nativeFile` 供原生工具继续处理。查看不发消息、不重新派单。签名链接不提供给模型或工作台。

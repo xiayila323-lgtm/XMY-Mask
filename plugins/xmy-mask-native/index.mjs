@@ -81,7 +81,7 @@ function notificationTool(proactive, binding, stateDirectory, assertCurrent) {
   };
 }
 
-function companyTools(config, { binding, assertBusiness, wechatOwner, assertNative = assertBusiness, opc, rememberResult, deliverOpcMedia }) {
+function companyTools(config, { binding, assertBusiness, wechatOwner, assertNative = assertBusiness, opc, prepareImages, rememberResult, deliverOpcMedia }) {
   const company = createCompanyClient({
     endpoint: config.companyOrigin,
     credential: process.env.XMY_MASK_COMPANY_SERVICE_KEY,
@@ -114,6 +114,10 @@ function companyTools(config, { binding, assertBusiness, wechatOwner, assertNati
       properties: {
         capabilityId: { type: 'string', maxLength: 160 },
         capability_id: { type: 'string', maxLength: 160 },
+        ...(opc && prepareImages && { imageIds: {
+          type: 'array', minItems: 1, maxItems: 9, uniqueItems: true, items: { type: 'string' },
+          description: '修图或参考图派给数字人时按顺序填本人原图的 xmy_mask_office_read 文件 id 或候选 readId。只传本次要求用的图，不填路径或链接。纯文字任务省略。',
+        } }),
         query: { type: 'string', maxLength: 12000, description: '只传该项需求，保留用户原意和关键原话，合并同一需求已确认的最新条件。不要转交其他问题或整段聊天。' },
       },
     },
@@ -123,9 +127,16 @@ function companyTools(config, { binding, assertBusiness, wechatOwner, assertNati
         return parcel({ action: 'invalid_arguments', reply: '调度参数无效，查询尚未发出。' });
       }
       const useOpc = opc && isOpcCapability(capabilityId);
+      const ids = args.imageIds;
+      if (ids !== undefined && (!useOpc || !prepareImages || !Array.isArray(ids) || !ids.length || ids.length > 9 ||
+          new Set(ids).size !== ids.length || ids.some(id => typeof id !== 'string' || !id.trim()))) {
+        return parcel({ action: 'image_unavailable', reply: opcNotices.image_unavailable });
+      }
       const assertCurrent = useOpc ? assertNative : assertBusiness;
       assertCurrent?.();
-      const result = await company.dispatch(capabilityId, args.query, callId, { assertCurrent, signal });
+      const result = await company.dispatch(capabilityId, args.query, callId, {
+        assertCurrent, signal, prepareImages: ids && (stop => prepareImages(ids, stop)),
+      });
       if (!useOpc) return parcel(result);
       assertCurrent();
       const { action, reply, mediaUrls = [], files = [], viewOnly = [], mediaHints, timeoutPhase } = result;
@@ -328,6 +339,7 @@ function registerShared(api, config) {
       if (identity || opc) {
         tools.push(...companyTools(config, {
           binding, assertBusiness, wechatOwner: owner, assertNative: assertCurrent, opc,
+          prepareImages: (ids, signal) => stock.prepareImages(ids, owner, context, assertCurrent, signal),
           rememberResult: result => stock.rememberResult(result, owner, context, assertCurrent),
           deliverOpcMedia: (media, signal) => stock.deliverOpcMedia(media, owner, context, assertCurrent, signal),
         }));
