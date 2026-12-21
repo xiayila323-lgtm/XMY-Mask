@@ -118,6 +118,7 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     }
     const writer = createOfficeTool({
       pluginDir, workspace,
+      prepareImages: (ids, signal) => prepareImages(ids, owner, context, assertCurrent, signal),
       async submit(mediaUrl, signal) {
         ownedAttachment(stateDirectory, undefined, mediaUrl, await workspace());
         signal?.throwIfAborted();
@@ -136,7 +137,7 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
 
   function prepareImages(ids, owner, context, assertCurrent, signal) {
     const access = workspaceAccess(owner, context, assertCurrent);
-    const stage = item => stageOpc(item, access, () => { signal.throwIfAborted(); assertCurrent(); }, signal);
+    const stage = item => stageOpc(item, access, () => { signal?.throwIfAborted(); assertCurrent(); }, signal);
     return inbox.prepareImages(owner, access, stage, ids, signal);
   }
 

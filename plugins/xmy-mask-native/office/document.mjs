@@ -15,7 +15,7 @@ function tableData({ headers, rows }, width) {
 }
 
 function word({ title, subtitle, sections }, require) {
-  const { Document, Packer, Paragraph, TextRun, Table, TableBorders, TableRow, TableCell, Footer, PageNumber, HeadingLevel } = require('docx');
+  const { Document, Packer, Paragraph, TextRun, ImageRun, Table, TableBorders, TableRow, TableCell, Footer, PageNumber, HeadingLevel } = require('docx');
   const width = 9986; // A4 minus two 960 twip margins
   const content = [];
   const run = (text, size = 22, color = ink, bold = false) => new TextRun({ text, font: 'Microsoft YaHei', size, color, bold });
@@ -32,6 +32,18 @@ function word({ title, subtitle, sections }, require) {
   if (subtitle) add(subtitle, { size: 23, color: muted });
   for (const section of sections) {
     if (section.heading) add(section.heading, { size: 30, color: teal, heading: HeadingLevel.HEADING_1 });
+    if (section.image) {
+      const image = section.image;
+      // ImageRun uses 96 dpi. Leave room for the section heading above a tall poster.
+      const scale = Math.min(width / 15 / image.width, 740 / image.height);
+      content.push(new Paragraph({
+        alignment: 'center', spacing: { after: 120 },
+        children: [new ImageRun({
+          type: image.mime === 'image/jpeg' ? 'jpg' : 'png', data: image.data,
+          transformation: { width: image.width * scale, height: image.height * scale },
+        })],
+      }));
+    }
     if (section.text) add(section.text);
     for (const bullet of section.bullets ?? []) add(bullet, { bullet: true });
     if (!section.headers?.length) continue;
@@ -67,7 +79,7 @@ function pdf({ title, subtitle, sections }, require) {
     normal: require.resolve('@expo-google-fonts/noto-sans-sc/400Regular/NotoSansSC_400Regular.ttf'),
     bold: require.resolve('@expo-google-fonts/noto-sans-sc/700Bold/NotoSansSC_700Bold.ttf'),
   };
-  // Only the two bundled typefaces are resources. User input is plain text, never a document definition.
+  // Only the bundled fonts come from disk. Images are verified attachment bytes.
   pdfmake.setUrlAccessPolicy(() => false);
   pdfmake.setLocalAccessPolicy(path => path === fonts.normal || path === fonts.bold);
   pdfmake.addFonts({ Noto: fonts });
@@ -75,8 +87,9 @@ function pdf({ title, subtitle, sections }, require) {
   const content = [{ text: title, fontSize: 23, bold: true, marginBottom: 6 }];
   if (subtitle) content.push({ text: subtitle, color: '#' + muted, marginBottom: 6 });
   for (const section of sections) {
-    const { heading, text, bullets, headers } = section;
+    const { heading, text, bullets, headers, image } = section;
     content.push({ text: heading, fontSize: 15, color: '#' + teal, bold: true, margin: [0, 8, 0, 6] });
+    if (image) content.push({ image: Buffer.from(image.data), fit: [499, 555], alignment: 'center', marginBottom: 8 });
     if (text) content.push({ text, marginBottom: 6 });
     if (bullets?.length) content.push({ ul: bullets, marginBottom: 6 });
     if (!headers?.length) continue;

@@ -891,6 +891,56 @@ test('direct, quoted and named WeChat images can be inspected on demand without 
   assert.equal(f.replies.size, 0);
 });
 
+test('Word, slides and PDF embed verified WeChat or employee originals and deliver once to the owner', async t => {
+  let downloads = 0;
+  const f = fixture(undefined, { vision: { detectMime }, opc: {
+    async readMedia() { downloads++; return { buffer: png, contentType: 'image/png' }; },
+  } });
+  t.after(() => rmSync(f.state, { recursive: true, force: true }));
+  const staging = nativeStagingRoot(f.state, 'one');
+  mkdirSync(staging, { recursive: true });
+  const path = join(staging, 'photo');
+  writeFileSync(path, png);
+  await f.incoming('one', { MediaPath: path, MediaType: 'image/*' });
+  await f.incoming('two');
+  const submitted = [];
+  const a = office(f, 'one', async ({ mediaUrl }) => submitted.push(readFileSync(mediaUrl)));
+  const b = office(f, 'two', async () => submitted.push(null));
+  const imageId = (await a.read({})).files[0].id;
+  const candidates = [{}, { viewOnly: true }];
+  const items = candidates.map((_, i) => ({ image: true, url: 'https://example.invalid/poster-' + i }));
+  await f.hooks.rememberResult({ items, candidates }, f.hooks.memoryOwner(a.context), a.context, () => {});
+  const job = (format, id, extra) => ({ format, title: '周末亲子游', sections: [{ heading: '现场照片', imageId: id, ...extra }] });
+  for (const id of [imageId, candidates[0].readId]) assert.equal((await b.write(job('docx', id))).delivery, 'not_submitted');
+  for (const task of [job('pptx', candidates[1].readId), job('docx', path), job('docx', 'https://example.invalid'),
+    job('docx', imageId, { image: { path } }), job('csv', imageId), job('docx', imageId, { imageLayout: 'left' })]) {
+    assert.equal((await a.write(task)).delivery, 'not_submitted');
+  }
+  assert.equal(downloads, 0);
+  assert.equal(submitted.length, 0);
+  const memory = t.mock.method(process, 'availableMemory', () => 1);
+  try {
+    assert.equal((await a.write(job('docx', imageId))).code, 'image_size');
+    assert.equal(submitted.length, 0);
+  } finally { memory.mock.restore(); }
+  for (const [format, id] of [['docx', imageId], ['pptx', candidates[0].readId], ['pdf', imageId]]) {
+    const args = job(format, id, format === 'pptx' ? { imageLayout: 'right', text: '正文可编辑' } : {});
+    const response = await a.write(args);
+    assert.equal(response.delivery, 'submitted', JSON.stringify(response));
+    if (format === 'pdf') assert.match(submitted.at(-1).toString('latin1'), /\/Subtype\s*\/Image/u);
+    else {
+      const zip = await JSZip.loadAsync(submitted.at(-1));
+      const media = zip.file(/^(word|ppt)\/media\/.+\.png$/iu);
+      assert.equal(media.length, 1);
+      assert.deepEqual(await media[0].async('nodebuffer'), png);
+    }
+  }
+  assert.equal(downloads, 1);
+  writeFileSync(path, Buffer.concat([png, png]));
+  assert.equal((await a.write(job('docx', imageId))).delivery, 'not_submitted');
+  assert.equal(submitted.length, 3);
+});
+
 test('OPC input resolves only this WeChat owner and session, even without image understanding', async t => {
   const f = fixture(undefined, { vision: { detectMime } });
   t.after(() => rmSync(f.state, { recursive: true, force: true }));

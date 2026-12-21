@@ -28,6 +28,7 @@ function plainText({ format, title, subtitle, sections }) {
 const { input, pluginDir } = workerData;
 const require = createRequire(pluginDir ? join(pluginDir, 'package.json') : import.meta.url);
 const render = { pptx: slides, docx: document, pdf: document, xlsx: spreadsheet, csv: spreadsheet, md: plainText, txt: plainText };
+let loadingImage = false;
 try {
   if (workerData.attachment) {
     const { readInboundAttachment, readLimited } = await import('../personal-data.mjs');
@@ -40,11 +41,25 @@ try {
       await extract(data, attachment.format, require) : new TextDecoder('utf-8', { fatal: true }).decode(data);
     parentPort.postMessage(textPage(body, offset));
   } else {
+    if (workerData.sources) {
+      const { imageSize } = require('image-size');
+      const { readPreparedImage } = await import('./inbox.mjs');
+      loadingImage = true;
+      const images = new Map();
+      for (const [id, source] of workerData.sources) {
+        const data = readPreparedImage(source);
+        const { width, height, type } = imageSize(data);
+        if (!['jpg', 'png'].includes(type) || !width || !height) throw Error('Invalid office image');
+        images.set(id, { data, width, height, mime: type === 'jpg' ? 'image/jpeg' : 'image/png' });
+      }
+      for (const part of input.sections) if (part.imageId) part.image = images.get(part.imageId);
+      loadingImage = false;
+    }
     const data = await render[input.format](input, require);
     parentPort.postMessage({ data });
   }
 } catch (error) {
-  const errorCode = error.code === 'MODULE_NOT_FOUND' ? 'missing_dependency' :
+  const errorCode = error.code === 'MODULE_NOT_FOUND' ? 'missing_dependency' : loadingImage ? 'image' :
     error instanceof RangeError ? 'layout' : 'render';
   parentPort.postMessage({ errorCode });
 }

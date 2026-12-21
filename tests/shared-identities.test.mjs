@@ -533,6 +533,8 @@ test('Mask reviews OPC results before submitting selected originals to the verif
   const edit = imageIds => execute({ capabilityId: 'opc/app_design', query: '只改第一张，参考后两张', imageIds });
   assert.equal(dispatch.parameters.properties.imageIds.type, 'array');
   const edited = await edit([direct, matching.candidates[1].readId, logo]);
+  assert.equal(edited.submittedImageCount, 3);
+  assert.equal('submittedImageCount' in matching, false);
   assert.deepEqual(uploads, [original, Buffer.from(sources[1]), png]);
   assert.deepEqual(calls.at(-1).attachments.map(img => img.content),
     [1, 2, 3].map(i => 'https://uploads.example.invalid/' + i + '/original'));

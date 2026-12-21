@@ -245,7 +245,10 @@ export function createOpcClient({ origin, companyId }, readToken, fetchImpl = (.
       const result = await readOpcResult(response.body, { signal: stop, onProgress, inputs: body.attachments });
       stop.throwIfAborted();
       assertCurrent?.();
-      if (result.action === 'completed' || result.action === 'needs_input') owners.set(id, sessionKey);
+      if (result.action === 'completed' || result.action === 'needs_input') {
+        owners.set(id, sessionKey);
+        if (body.attachments?.length) return { ...result, submittedImageCount: body.attachments.length };
+      }
       return result;
     } catch (error) {
       signal?.throwIfAborted();

@@ -1,6 +1,6 @@
 {
   "name": "xmy-mask",
-  "version": "0.2.27",
+  "version": "0.2.28",
   "private": true,
   "type": "module",
   "engines": {
@@ -16,6 +16,7 @@
     "@expo-google-fonts/noto-sans-sc": "0.4.4",
     "docx": "9.17.0",
     "exceljs": "4.4.0",
+    "image-size": "2.4.0",
     "jszip": "3.10.2",
     "pdfmake": "0.3.16",
     "pptxgenjs": "4.0.1",

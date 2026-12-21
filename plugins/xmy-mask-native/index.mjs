@@ -159,6 +159,7 @@ function companyTools(config, { binding, assertBusiness, wechatOwner, assertNati
       if (!sourceText && !items.length) return parcel({ action: 'empty', reply: opcNotices.empty });
       signal?.throwIfAborted();
       const material = { action, ...(sourceText && { sourceText }) };
+      if (result.submittedImageCount) material.submittedImageCount = result.submittedImageCount;
       const hint = value => clean(value)?.replace(/https?:\/\/\S+/giu, '').replace(/\s+/gu, ' ').trim().slice(0, 96) || undefined;
       const candidates = items.map(({ url, image, name }, i) => {
         const info = mediaHints?.get(url);

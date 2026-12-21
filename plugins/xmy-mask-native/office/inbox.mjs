@@ -16,6 +16,21 @@ const imageHeaderBytes = 8192;
 const formatOf = name => extname(name).slice(1).toLowerCase();
 const digest = parts => createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 24);
 const version = stat => [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs];
+
+// Only prepareImages constructs this descriptor. Recheck the same original
+// at the time of use, including when the office worker opens it later.
+export function readPreparedImage({ stateDirectory, owner, workspace, path, size, expected }, prefix) {
+  function checkVersion() {
+    const current = version(lstatSync(path));
+    if (expected.some((value, i) => value !== current[i])) throw Error('Image changed');
+  }
+  if (workspace) ownedAttachment(stateDirectory, undefined, path, workspace);
+  checkVersion();
+  const buffer = workspace ? readLimited(workspace, path, size, prefix) :
+    readInboundAttachment(stateDirectory, owner, { path }, prefix);
+  checkVersion();
+  return buffer;
+}
 const bootstrap = /^(?:AGENTS|SOUL|IDENTITY|CAPABILITIES|MEMORY|USER|TOOLS|BOOTSTRAP|HEARTBEAT)\.md$/iu;
 
 // Both generators save originals at the root. Rebuild references from the
@@ -155,7 +170,7 @@ export function createOfficeInbox(stateDirectory, pluginDir, vision) {
     const selected = ids.map(id => files.get(id) ?? disk.find(file => file.id === id));
     async function verify() {
       await access();
-      signal.throwIfAborted();
+      signal?.throwIfAborted();
       for (const item of selected) {
         if (!item || item.viewOnly || !(item.image || item.media?.image) ||
             (!item.workspace && (files.get(item.id) !== item || !owns(owner, sessionId, item)))) {
@@ -169,21 +184,12 @@ export function createOfficeInbox(stateDirectory, pluginDir, vision) {
       const path = item.media ? await stage(item.media, signal) : item.path;
       const stat = item.media ? item.media.local?.stat : item.stat;
       if (!path || !stat || !stat.size || stat.size > 20 * 1024 * 1024) throw Error('Invalid image size');
-      function checkVersion() {
-        const current = version(lstatSync(path));
-        if (version(stat).some((value, i) => value !== current[i])) throw Error('Image changed');
-      }
-      function read(prefix) {
-        if (item.workspace || item.media) ownedAttachment(stateDirectory, undefined, path, root);
-        checkVersion();
-        const buffer = item.workspace || item.media ? readLimited(root, path, stat.size, prefix) :
-          readInboundAttachment(stateDirectory, owner, { path }, prefix);
-        checkVersion();
-        return buffer;
-      }
+      const source = { stateDirectory, owner, workspace: item.workspace || item.media ? root : undefined,
+        path, size: stat.size, expected: version(stat) };
+      const read = prefix => readPreparedImage(source, prefix);
       const mime = await vision.detectMime({ buffer: read(imageHeaderBytes) });
       if (!mime?.startsWith('image/') || !images.has(mime.slice(6))) throw Error('Unsupported image type');
-      originals.push({ mime, read });
+      originals.push({ mime, read, source });
     }
     return { verify, images: originals };
   }

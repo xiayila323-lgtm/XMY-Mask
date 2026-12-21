@@ -9,6 +9,8 @@ const section = {
   type: 'object', additionalProperties: false, required: ['heading'],
   properties: {
     heading, text: { type: 'string' }, bullets: { type: 'array', items: { type: 'string' } },
+    imageId: { type: 'string', description: '在 Word、PPT 或 PDF 本节嵌入本人 JPEG/PNG 原图。填 xmy_mask_office_read 的图片 id 或数字人候选 readId，不能填路径或网址。' },
+    imageLayout: { type: 'string', enum: ['left', 'right', 'full'], description: '仅 PPT 插图可选，图居左、居右或单独大图展示。' },
     headers: { type: 'array', items: heading, description: '表头，和 rows 一起使用。' },
     rows: { type: 'array', items: { type: 'array', items: { type: ['string', 'number', 'boolean', 'null'] } },
       description: '二维数据，每行与表头等长。金额等用数字，编号用字符串，缺值用 null。' },
@@ -50,7 +52,12 @@ function validate(input) {
         (bullets !== undefined && (!Array.isArray(bullets) || !bullets.every(v => validText(v) && v.trim()))) ||
         (notes !== undefined && (!ppt || !validText(notes)))) return '请检查正文和要点，演讲备注仅适用于 PPT。';
     if (sheet && (text || bullets?.length)) return '工作表请用表头和数据行表达内容。';
-    if (!sheet && !text?.trim() && !bullets?.length && !rows?.length) return '请补充章节正文、要点或表格数据。';
+    if (part.imageId !== undefined && (!['docx', 'pdf', 'pptx'].includes(input.format) ||
+        typeof part.imageId !== 'string' || !part.imageId.trim())) return 'Word、PPT 或 PDF 插图请使用本人图片的文件 id。';
+    if (part.imageLayout !== undefined && (!ppt || !part.imageId || !section.properties.imageLayout.enum.includes(part.imageLayout))) {
+      return '图片版式只适用于带图的 PPT 页面。';
+    }
+    if (!sheet && !text?.trim() && !bullets?.length && !rows?.length && !part.imageId) return '请补充章节正文、要点、插图或表格数据。';
     if (!sheet && [headers, rows, chart, totals].every(v => v === undefined)) continue;
     const columns = ppt ? 8 : sheet ? 128 : 12;
     if (!Array.isArray(headers) || !headers.length || headers.length > columns || !headers.every(label) ||
@@ -95,7 +102,7 @@ export async function runOffice(job, pluginDir, signal) {
 const result = data => ({ content: [{ type: 'text', text: JSON.stringify(data) }] });
 const failure = (code, reply) => result({ delivery: 'not_submitted', code, reply });
 
-export function createOfficeTool({ pluginDir, workspace, submit }) {
+export function createOfficeTool({ pluginDir, workspace, submit, prepareImages }) {
   return {
     name: 'xmy_mask_office', label: '制作并发送办公文件',
     description: '在本人工作区新建并发送可编辑的 PowerPoint、Word、Excel 或 PDF、CSV、Markdown、TXT 文件到当前微信。按需求写完整内容，每份文件调用一次。submitted 后不要重复发送，仅在文件全部提交且没有待答问题时用 NO_REPLY 结束。',
@@ -107,8 +114,27 @@ export function createOfficeTool({ pluginDir, workspace, submit }) {
       try {
         signal?.throwIfAborted();
         const root = await workspace();
+        const ids = [...new Set(input.sections.map(part => part.imageId).filter(Boolean))];
+        let sources, originals;
+        if (ids.length) {
+          phase = 'image';
+          originals = await prepareImages(ids, signal);
+          await originals.verify();
+          sources = new Map(ids.map((id, i) => {
+            const { mime, source } = originals.images[i];
+            if (!['image/jpeg', 'image/png'].includes(mime)) throw Error('Unsupported office image');
+            return [id, source];
+          }));
+          // Buffers are outside the worker heap. Budget originals, encoded copies and the output archive.
+          const imageBytes = input.sections.reduce((n, s) => n + (s.imageId ? sources.get(s.imageId).size : 0), 0);
+          const available = process.availableMemory();
+          if (available > 0 && 4 * imageBytes > available) {
+            return failure('image_size', '当前可用内存不足以处理这批原图，请按章节分份制作，保留原图。');
+          }
+        }
         phase = 'render';
-        const { data, errorCode } = await runOffice({ input }, pluginDir, signal);
+        const { data, errorCode } = await runOffice({ input, sources }, pluginDir, signal);
+        if (errorCode === 'image') return failure('image', '图片无法解读，请核对 JPEG 或 PNG 原件，文件未发送。');
         if (errorCode === 'missing_dependency') return failure(errorCode, '当前服务缺少文件生成组件，未生成附件。');
         if (errorCode === 'layout') return failure(errorCode, '内容超出版面，请缩短标题或拆分较长的表格行。');
         if (!data?.length) return failure('render', '本次文件生成失败，未发送附件。');
@@ -116,6 +142,7 @@ export function createOfficeTool({ pluginDir, workspace, submit }) {
         const filename = (stem || 'Mask') + '-' + randomUUID().slice(0, 8) + '.' + input.format;
         const path = join(root, filename);
         phase = 'workspace';
+        await originals?.verify();
         if (root !== await workspace()) throw new Error('Workspace changed');
         signal?.throwIfAborted();
         phase = 'save';
@@ -128,6 +155,7 @@ export function createOfficeTool({ pluginDir, workspace, submit }) {
       } catch {
         signal?.throwIfAborted();
         return failure(phase, {
+          image: '插图不可用，请核对本人可用的 JPEG 或 PNG 原图，文件未发送。',
           workspace: '当前微信工作区不可用，未发送附件。', render: '本次文件生成未完成，未发送附件。',
           save: '文件保存失败，未发送附件。', delivery: '无法确认当前会话与附件归属，未发送附件。',
         }[phase]);

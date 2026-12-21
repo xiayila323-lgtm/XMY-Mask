@@ -6,13 +6,14 @@ const LEFT = 0.82;
 const BOTTOM = 6.96;
 
 // Estimate wrapped lines in ems, but insert a break only at an actual page boundary.
-function* pages(value, capacity, limit = Infinity) {
+function* pages(value, capacity, limit = Infinity, first) {
   let text = '', lines = 1, used = 0;
   for (const char of String(value ?? '').replace(/\r\n?/g, '\n')) {
     const width = /[ -~]/.test(char) ? 0.65 : 1;
-    if (char === '\n' || used + width > capacity) {
-      if (++lines > limit) {
-        yield { text, lines: limit };
+    if (char === '\n' || used + width > (first?.capacity ?? capacity)) {
+      if (++lines > (first?.limit ?? limit)) {
+        yield { text, lines: lines - 1 };
+        first = undefined; // Continuation slides use the full width.
         text = '';
         lines = 1;
         if (char === '\n') { used = 0; continue; }
@@ -23,6 +24,21 @@ function* pages(value, capacity, limit = Infinity) {
     text += char;
   }
   yield { text, lines };
+}
+
+function picture(current, { image, imageLayout, heading, text, bullets }) {
+  const split = imageLayout !== 'full' && (text?.trim() || bullets?.length);
+  const left = imageLayout === 'left';
+  const height = BOTTOM - current.y;
+  const scale = Math.min(WIDTH * (split ? 0.54 : 1) / image.width, height / image.height);
+  const w = image.width * scale, h = image.height * scale;
+  const x = split ? (left ? LEFT : LEFT + WIDTH - w) : LEFT + (WIDTH - w) / 2;
+  current.slide.addImage({
+    data: 'data:' + image.mime + ';base64,' + Buffer.from(image.data).toString('base64'),
+    x, y: current.y + (height - h) / 2, w, h, altText: heading,
+  });
+  if (split) current.column = { x: left ? LEFT + w + 0.48 : LEFT, w: WIDTH - w - 0.48 };
+  else current.y = BOTTOM;
 }
 
 function text(slide, value, y, h, fontSize, style = {}) {
@@ -95,14 +111,21 @@ export async function slides({ title, subtitle, sections }, require) {
       return { slide, y: h + 0.91 };
     }
     let current = next();
+    const lineLimit = Math.min(9, Math.floor((BOTTOM - current.y - 0.06) / 0.44));
     if (notes) current.slide.addNotes(notes);
+    if (section.image) picture(current, section);
     function paragraph(value, bullet = false) {
       if (!value) return;
-      for (const part of pages(value, 35, 9)) {
+      if (current.y + 0.5 > BOTTOM) current = next();
+      const first = current.column && {
+        capacity: Math.floor(35 * current.column.w / WIDTH) - (bullet ? 2 : 0),
+        limit: Math.floor((BOTTOM - current.y - 0.06) / 0.44),
+      };
+      for (const part of pages(value, 35, lineLimit, first)) {
         const h = part.lines * 0.44 + 0.06;
         if (current.y + h > BOTTOM) current = next();
         text(current.slide, part.text, current.y, h, 20, {
-          valign: 'top', lineSpacing: 30, ...(bullet && { bullet: { indent: 24 } }),
+          ...current.column, valign: 'top', lineSpacing: 30, ...(bullet && { bullet: { indent: 24 } }),
         });
         current.y += h + 0.14;
         bullet = false;
@@ -110,6 +133,7 @@ export async function slides({ title, subtitle, sections }, require) {
     }
     paragraph(section.text);
     for (const item of bullets) paragraph(item, true);
+    if (headers && current.column) current = next();
     if (chart) {
       const labels = rows.map(row => String(row[0]));
       const dense = labels.some(label => label.length * labels.length > 50);

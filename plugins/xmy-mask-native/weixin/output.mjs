@@ -6,11 +6,14 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { sharedWechatEnabled } from './experience.mjs';
 import { sameWechatBinding, sharedWechatManagesAccount } from './shared-identities.mjs';
 
-const sensitiveAssignment = /(\b(?:access[_-]?token|bot[_-]?token|context[_-]?token|gateway[_-]?token|api[_-]?key|client[_-]?secret|password|secret|authorization)\b["']?\s*[:=]\s*)(?:["'][^"'\r\n]*["']|Bearer\s+\S+|[^\s,;}]+)/giu;
-const secrets = /\bBearer[ \t]+[A-Za-z0-9._~+/=-]+|\b(?:gh[pousr]_|github_pat_|sk-(?:proj-)?)[A-Za-z0-9_-]{16,}/gu;
-const internalPath = /(?:[a-z]:[\\/]|\\\\[^\\/\s]+[\\/]|(?:^|[ "'=(])\/(?:Users|home|root|var|private|mnt|opt|tmp|etc|srv)(?:\/|$)|(?:\.openclaw|AppData|node_modules)[\\/])/imu;
+const sensitiveAssignment = /((?:\b(?:access[_-]?token|bot[_-]?token|context[_-]?token|gateway[_-]?token|api[_-]?key|client[_-]?secret|password|secret|authorization)\b["']?|[?&#](?:(?:id[_-]?|refresh[_-]?)?token|auth[_-]?key|sign?|(?:(?:x-(?:amz|oss|goog|cos)|q)-)?signature))\s*[:=]\s*)(?:["'][^"'\r\n]*["']|Bearer\s+\S+|[^\s,;}]+)/giu;
+const secrets = /\bBearer[ \t]+[A-Za-z0-9._~+/=-]+|\b(?:gh[pousr]_|github_pat_|sk-(?:proj-)?)[A-Za-z0-9_-]{16,}|\bhttps?:\/\/[^\s/?#@]+@/giu;
+// Match a drive letter at a word boundary, never the "s:/" in https://.
+const internalPath = /(?:\b(?:[a-z]|file):[\\/]|\\\\[^\\/\s]+[\\/]|(?:^|[ "'=(])\/(?:Users|home|root|var|private|mnt|opt|tmp|etc|srv)(?:\/|$)|(?:\.openclaw|AppData|node_modules)[\\/])/imu;
 const diagnostic = /(?:\b(?:EPERM|EACCES|ENOENT|EBUSY|ETIMEDOUT|ECONNRESET|ECONNREFUSED|SQLITE_(?:BUSY|LOCKED|ERROR))\b|\b(?:[A-Z]\w*Error|Error|Exception|Traceback)(?::|\s+\[ERR_[A-Z_]+\]|\s*\(most recent call last\))|\bnode:(?:internal|fs|module|path)(?:[/:]|\b)|^\s*Node\.js\s+v\d+(?:\.\d+)+\s*$|^\s*at\s+[^\r\n]+(?:\(|:\d+|\[eval\])|\b(?:stderr|stdout|exitCode|syscall|errno)\b\s*[:=]|\bcommand exited with code\b|\bwas auto-disabled\b|^\s*(?:⚠️?\s*)?消息发送失败\s*:)/imu;
-const command = /(?:^|[\r\n>])\s*(?:PS\s+[^\r\n]+>|[$#]\s+|(?:sudo\s+)?(?:openclaw|powershell(?:\.exe)?|pwsh|cmd(?:\.exe)?|node(?:\.exe)?|npm|npx|git|curl|bash|pip3?|python3?)(?:\s|$))|\bopenclaw\s+(?:automations|cron|gateway|config|plugins|channels)\s+\S+|\b(?:Remove-Item|Set-ExecutionPolicy|Invoke-Expression|Start-Process)\s+|[\x60]{3,}\s*(?:terminal|shell|bash|sh|console|cmd|powershell|ps1|zsh)\b/imu;
+// Markdown headings and dollar prices share prefixes with terminal prompts.
+const prompt = /(?:^|[\r\n>])[ \t]*(?:[Pp][Ss][ \t]+[^\r\n]+>|\$[ \t]+[^\s\d]|#[ \t]+(?:[~./]\S+|(?:sudo|pwd|ls|cd|cat|echo|env|whoami|hostname|uname|id|wget|rm|mv|cp|chmod|chown|systemctl)(?:[ \t]|$)|[a-z][\w.-]*[ \t]+(?:--?[a-zA-Z]|[.~]?\/\S|\$[a-zA-Z_])))/mu;
+const command = /(?:^|[\r\n>])[ \t]*(?:#[ \t]+)?(?:sudo[ \t]+)?(?:openclaw|powershell(?:\.exe)?|pwsh|cmd(?:\.exe)?|node(?:\.exe)?|npm|npx|git|curl|bash|pip3?|python3?)(?=[ \t]*$|[ \t]+(?:[\w./\\"'~$-]|\S+\.(?:py|ps1|sh|m?js)\b))|\bopenclaw\s+(?:automations|cron|gateway|config|plugins|channels)\s+\S+|\b(?:Remove-Item|Set-ExecutionPolicy|Invoke-Expression|Start-Process)\s+|[\x60]{3,}\s*(?:terminal|shell|bash|sh|console|cmd|powershell|ps1|zsh)\b/imu;
 const diagnosticFile = /(?:\.(?:log|jsonl|env|key|pem|pfx|sqlite(?:3)?|db|dump|stacktrace)$|(?:^|[._-])(?:auth|credentials|secrets?|tokens?|openclaw)(?:[._-]|$))/iu;
 const transient = new Set(['EBUSY', 'EAGAIN', 'EMFILE', 'ENFILE', 'SQLITE_BUSY', 'SQLITE_LOCKED']);
 const protectedNotice = '这段结果还需整理。可以先在聊天里看能直接使用的内容。';
@@ -69,7 +72,7 @@ function classify(text, protectedValues) {
       /\b(?:writeFileSync|writeFile|writeSync)\b/u.test(scan) ? 'artifact' : 'execution';
     return { code: code ?? 'DIAGNOSTIC', notice: userFailure({ phase, code }) };
   }
-  if (internalPath.test(scan) || command.test(scan) || redactDiagnostic(scan, protectedValues) !== scan) {
+  if (internalPath.test(scan) || prompt.test(scan) || command.test(scan) || redactDiagnostic(scan, protectedValues) !== scan) {
     return { code: 'PROTECTED_OUTPUT', notice: protectedNotice };
   }
   return undefined;
