@@ -310,15 +310,20 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     try {
       const owner = pairedIdentity(source.AccountId, source.From, key, context.cfg);
       const sessionId = await attachWorkspace(owner, context.cfg);
-      if (event.sendPolicy === 'allow') {
-        inbox.remember(owner, sessionId, source);
-        if (workbench && !event.isTailDispatch) {
+      if (event.sendPolicy === 'allow' && !event.isTailDispatch) {
+        const waiting = inbox.remember(owner, sessionId, source);
+        if (workbench) {
           const { storageKey, ...routeOwner } = owner;
           try {
-            replies?.begin(routeOwner, sessionId, event.runId);
+            if (!waiting) replies?.begin(routeOwner, sessionId, event.runId);
             recordWechatInput(workbench, routeOwner, source);
           }
           catch { logException(report, 'workbench-message', 'Could not record WeChat input'); }
+        }
+        if (waiting) {
+          context.recordProcessed?.('completed', { reason: 'attachment_received' });
+          context.markIdle?.('message_completed');
+          return stop();
         }
       }
       // Let OpenClaw hand the original turn to Mask for intent and capability selection.
@@ -453,5 +458,5 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     catch { logException(report, 'workbench-message', 'Could not record WeChat reply'); }
   }
 
-  return { reply, restoreWorkspace, resumeWorkspace, memoryOwner, officeTools, prepareImages, rememberResult, deliverOpcMedia, modelOutput, normalizeReplyMedia, sending, sent };
+  return { reply, uploadHint: inbox.uploadHint, restoreWorkspace, resumeWorkspace, memoryOwner, officeTools, prepareImages, rememberResult, deliverOpcMedia, modelOutput, normalizeReplyMedia, sending, sent };
 }

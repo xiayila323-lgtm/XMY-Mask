@@ -335,7 +335,11 @@ test('Mask reviews OPC results before submitting selected originals to the verif
       AccountId: b.accountId, From: b.fromUserId, To: b.fromUserId, OriginatingTo: b.fromUserId,
       OriginatingChannel: channelId, Provider: channelId, ChatType: 'direct', SessionKey: key(b), Body, ...media,
     };
-    assert.equal(await hooks.get('reply_dispatch').handler({ ctx, sendPolicy: 'allow' }, { cfg }), undefined);
+    const turn = await hooks.get('reply_dispatch').handler({ ctx, sendPolicy: 'allow' }, {
+      cfg, dispatcher: { getQueuedCounts: () => ({ final: 0 }) },
+    });
+    if (Body === '[图片]' && media) assert.equal(turn?.handled, true);
+    else assert.equal(turn, undefined);
   }
   for (const Body of ['请整理会议纪要', '云南有哪些地方适合亲子玩？', query]) await incoming(Body);
   const workspace = nativeSessionWorkspace(cfg, stateDirectory, key(b));
@@ -527,6 +531,12 @@ test('Mask reviews OPC results before submitting selected originals to the verif
   writeFileSync(path, original);
   writeFileSync(join(workspace, 'private-logo.png'), png);
   await incoming('[图片]', { MediaPath: path, MediaType: 'image/*' });
+  await incoming('帮我把图中的人去掉');
+  const hint = await promptHook.handler({}, { ...promptContext, sessionId: entry.sessionId });
+  assert.match(hint.appendSystemContext, /uploadOrder/u);
+  assert.doesNotMatch(hint.appendSystemContext, /private-camera/u);
+  const otherHint = await promptHook.handler({}, { ...promptContext, sessionId: 'other-session' });
+  assert.doesNotMatch(otherHint.appendSystemContext, /uploadOrder/u);
   const { files } = await read({});
   const direct = files.find(file => file.name === 'private-camera').id;
   const logo = files.find(file => file.name === 'private-logo.png').id;

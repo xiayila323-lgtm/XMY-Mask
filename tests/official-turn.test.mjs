@@ -846,6 +846,126 @@ test('office lists its own drafts alongside verified WeChat uploads and paginate
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
 const detectMime = async ({ buffer }) => buffer.subarray(0, png.length).equals(png) ? 'image/png' : undefined;
 
+test('standalone uploads wait silently in send order for the next instruction, isolated per WeChat', async t => {
+  const messages = [];
+  const f = fixture(undefined, { workbench: { userMessage(_owner, message) { messages.push(message); } } });
+  t.after(() => rmSync(f.state, { recursive: true, force: true }));
+  const dir = nativeStagingRoot(f.state, 'one');
+  mkdirSync(dir, { recursive: true });
+  const a = office(f, 'one'), b = office(f, 'two');
+  const names = ['one.png', 'brief.txt', 'two.png'];
+  for (const name of names) {
+    const path = join(dir, name);
+    const label = name.endsWith('.png') ? '[图片]' : '[文件]';
+    writeFileSync(path, name === 'brief.txt' ? '本次资料' : png);
+    const turn = await f.incoming('one', { Body: label, CommandBody: label, MediaPath: path,
+      MediaType: label === '[图片]' ? 'image/*' : 'application/octet-stream', MessageSid: name });
+    assert.deepEqual(turn, { handled: true, queuedFinal: false, counts: { final: 0 } });
+  }
+  assert.equal(messages.length, 3);
+  assert.equal(f.replies.size, 0);
+  assert.equal(await f.incoming('two', { Body: '把刚才的文件做成课件' }), undefined);
+  assert.deepEqual((await b.read({})).files, []);
+  assert.equal(await f.incoming('one', { Body: '结合这两张图和文件做课件' }), undefined);
+  const files = (await a.read({})).files;
+  assert.deepEqual(files.map(file => file.name), names);
+  assert.deepEqual(files.map(file => file.uploadOrder), [1, 2, 3]);
+  assert.equal((await a.read({ id: files[1].id })).text, '本次资料');
+  assert.equal((await b.read({ id: files[1].id })).status, 'unavailable');
+  assert.equal(await f.incoming('one', { Body: '谢谢' }), undefined);
+  assert.ok((await a.read({})).files.every(file => !file.uploadOrder));
+  assert.equal((await a.read({ id: files[1].id })).text, '本次资料');
+});
+
+test('voice notes, speech transcripts, captions, quotes and bare text keep native dispatch', async t => {
+  const f = fixture();
+  t.after(() => rmSync(f.state, { recursive: true, force: true }));
+  const dir = nativeStagingRoot(f.state, 'one');
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, 'photo.png');
+  writeFileSync(path, png);
+  const media = { MediaPath: path, MediaType: 'image/*' };
+  for (const message of [
+    { Body: '[图片]' }, { Body: '[语音]', MediaPath: path, MediaType: 'audio/wav' },
+    { Body: '帮我看图', ...media }, { Body: '[文件]', RawBody: '总结一下', ...media },
+    { Body: '[图片]', ReplyToIsQuote: true, ...media }, { Body: '[语音]', Transcript: '读上图', ...media },
+  ]) assert.equal(await f.incoming('one', message), undefined);
+});
+
+test('a voice memo sent as a file waits and uses native audio only when requested by its owner', async t => {
+  const calls = [];
+  const f = fixture(undefined, { vision: { async runFile(params) {
+    calls.push(params);
+    return { text: '第一段录音。' };
+  } } });
+  t.after(() => rmSync(f.state, { recursive: true, force: true }));
+  const dir = nativeStagingRoot(f.state, 'one');
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, 'memo.m4a');
+  writeFileSync(path, 'fixture');
+  const turn = await f.incoming('one', { Body: '[文件]', MediaPath: path, MediaType: 'application/octet-stream' });
+  assert.equal(turn?.handled, true);
+  assert.equal(await f.incoming('one', { Body: '整理这段录音' }), undefined);
+  const a = office(f, 'one'), b = office(f, 'two');
+  const { id } = (await a.read({})).files[0];
+  assert.equal((await b.read({ id })).status, 'unavailable');
+  assert.equal(calls.length, 0);
+  assert.equal((await a.read({ id })).text, '第一段录音。');
+  assert.equal((await a.read({ id })).text, '第一段录音。');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].filePath, path);
+  assert.equal(calls[0].capability, 'audio');
+  assert.equal(calls[0].mime, 'audio/mp4');
+  assert.deepEqual(calls[0].scopeContext, { channel, sessionKey: a.context.sessionKey, chatType: 'direct' });
+  writeFileSync(path, 'different recording');
+  assert.equal((await a.read({ id })).status, 'unavailable');
+});
+
+test('recording reads report missing providers and discard results after session changes', async t => {
+  const vision = {};
+  const f = fixture(undefined, { vision });
+  t.after(() => rmSync(f.state, { recursive: true, force: true }));
+  const dir = nativeStagingRoot(f.state, 'one');
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, 'meeting.mp3');
+  writeFileSync(path, 'test');
+  await f.incoming('one', { Body: '[文件]', MediaPath: path });
+  await f.incoming('one', { Body: '转写录音' });
+  const a = office(f, 'one');
+  const { id } = (await a.read({})).files[0];
+  assert.equal((await a.read({ id })).status, 'audio_unavailable');
+  vision.runFile = async () => ({ decision: { outcome: 'skipped' } });
+  assert.equal((await a.read({ id })).status, 'audio_unavailable');
+  vision.runFile = async () => { throw Error('private'); };
+  assert.equal((await a.read({ id })).status, 'audio_failed');
+  vision.runFile = async () => {
+    f.saved.get(a.context.sessionKey).sessionId = 'changed';
+    return { text: 'must not appear' };
+  };
+  assert.equal((await a.read({ id })).status, 'unavailable');
+});
+
+test('native PDF is made available on demand in a writable owner workspace only', async t => {
+  const f = fixture();
+  t.after(() => rmSync(f.state, { recursive: true, force: true }));
+  const dir = nativeStagingRoot(f.state, 'one');
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, 'meeting.pdf');
+  writeFileSync(path, '%PDF-fixture');
+  assert.equal((await f.incoming('one', { Body: '[文件]', MediaPath: path })).handled, true);
+  const a = office(f, 'one');
+  const entry = f.saved.get(a.context.sessionKey);
+  const { id } = (await a.read({})).files[0];
+  entry.permissionMode = 'read-only';
+  assert.equal((await a.read({ id })).status, 'unavailable');
+  entry.permissionMode = 'workspace';
+  const copy = await a.read({ id });
+  assert.match(copy.nativeFile, /^wechat-[a-f0-9-]+\.pdf$/u);
+  assert.equal(readFileSync(join(entry.sessionRoot, copy.nativeFile), 'utf8'), '%PDF-fixture');
+  assert.equal((await a.read({ id })).nativeFile, copy.nativeFile);
+  assert.equal((await a.read({})).files.length, 1);
+});
+
 test('direct, quoted and named WeChat images can be inspected on demand without OPC or resending', async t => {
   const calls = [];
   const f = fixture(undefined, { vision: { detectMime, async describeImageFile(params) {
