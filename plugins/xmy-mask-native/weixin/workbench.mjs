@@ -21,7 +21,8 @@ function replyUsage(usage) {
   const { input, output, cacheRead = 0, cacheWrite = 0 } = usage;
   const prompt = input + cacheRead + cacheWrite;
   const total = usage.total ?? prompt + output;
-  if (![input, output, cacheRead, cacheWrite, prompt, total].every(n => Number.isSafeInteger(n) && n >= 0)) return;
+  if (![input, output, cacheRead, cacheWrite, prompt].every(n => Number.isInteger(n) && n >= 0 && n <= 0xffffffff) ||
+      total !== prompt + output) return;
   return { input_tokens: prompt, output_tokens: output, total_tokens: total };
 }
 
@@ -48,8 +49,10 @@ export function createWorkbenchReplies(workbench, renderWechatText) {
       const turn = pending.get(turnKey(sessionKey, runId)) ?? pending.get(sessionKey);
       if (!turn || !runId || (sessionId && turn.sessionId !== sessionId) ||
           (turn.reply && turn.reply.id !== runId)) return;
+      // A second final hook without usage must not erase the reported total.
+      if (!usage && turn.reply?.usage && text) return;
       turn.reply = undefined;
-      if (!usage || typeof text !== 'string' || !text.trim() || text.trim() === 'NO_REPLY') return;
+      if (typeof text !== 'string' || !text.trim() || text.trim() === 'NO_REPLY') return;
       // A withheld draft has no send receipt of its own. Count its reported
       // usage once with the eventual reply, even if two hooks see that reply.
       const current = turn.carry && replyUsage(usage);
@@ -136,9 +139,22 @@ function bodyOf({ type = 'text', content, mediaUrl }, token) {
   if (text.trim() && type !== 'voice') return { message_type: 'text', content: text };
 }
 
-// One ordered outbox per robot. The binding event ID also scopes a conversation
-// to one authorization. No callback request runs on the WeChat delivery path.
-export function openWorkbench({ stateDirectory, origin, token, now = Date.now, request = fetch, warn = () => {} }) {
+function quotaResult(data, token, mobile) {
+  if (data?.ok !== true || typeof data.billing_enabled !== 'boolean' || typeof data.can_continue !== 'boolean' ||
+      !Number.isFinite(data.remaining_points) || data.remaining_points < 0 || typeof data.message !== 'string') {
+    return { status: 'unavailable' };
+  }
+  // The workbench decides eligibility, including zero balances with billing off.
+  return {
+    status: data.can_continue ? 'allow' : 'deny',
+    billingEnabled: data.billing_enabled, remainingPoints: data.remaining_points,
+    message: redactDiagnostic(data.message, [token, mobile.slice(-11)]),
+  };
+}
+
+// One ordered outbox per robot. A quota decision is for the current invocation
+// only. Never cache it, put it in the outbox or wait on unrelated callbacks.
+export function openWorkbench({ stateDirectory, origin, token, now = Date.now, request = fetch, warn = () => {}, onExhausted }) {
   if (!token || /\s/u.test(token) || new URL(origin).origin !== origin || !origin.startsWith('https://')) {
     throw Error('Invalid workbench configuration');
   }
@@ -323,19 +339,36 @@ export function openWorkbench({ stateDirectory, origin, token, now = Date.now, r
     }
   }
 
-  async function deliver(row, signal) {
+  async function post(kind, body, signal) {
     let status, result;
     try {
-      const timeout = AbortSignal.timeout(10_000);
-      const response = await request(origin + '/api/mask/robot/' + row.kind, {
+      const timeout = AbortSignal.timeout(kind === 'quota' ? 5000 : 10_000);
+      const response = await request(origin + '/api/mask/robot/' + kind, {
         method: 'POST', redirect: 'error', signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
         headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json; charset=utf-8' },
-        body: row.body,
+        body,
       });
       status = response.status;
       if (status === 200) result = await response.json();
       else await response.body?.cancel();
     } catch { /* Never log the remote error, headers, body or mobile. */ }
+    return { status, result };
+  }
+
+  async function quota(owner, signal) {
+    const unavailable = { status: 'unavailable' };
+    if (!owner?.accountId || !owner.sessionKey || signal?.aborted || !db.isOpen) return unavailable;
+    const row = find.get(owner.accountId);
+    if (!row) return { status: 'unlinked' };
+    if (row.status !== 'bound' || row.sender !== owner.fromUserId || row.saved !== owner.savedAt ||
+        !isMobileBind({ mobile: row.mobile })) return unavailable;
+    const { result } = await post('quota', JSON.stringify({ mobile: row.mobile }), signal);
+    if (signal?.aborted || !db.isOpen || byBinding.get(row.binding)?.status !== 'bound') return unavailable;
+    return quotaResult(result, token, row.mobile);
+  }
+
+  async function deliver(row, signal) {
+    const { status, result } = await post(row.kind, row.body, signal);
     if (signal?.aborted) return;
     const opening = row.kind === 'bind' && JSON.parse(row.body).status === 'bound';
     // A rejected phone or a conflicting owner must never accrue a chat backlog.
@@ -346,8 +379,9 @@ export function openWorkbench({ stateDirectory, origin, token, now = Date.now, r
       if (!delay) warn('Mask workbench ' + row.kind + ' pending after ' + (status ?? 'network failure') + '.');
       return;
     }
+    let removed;
     transaction(() => {
-      remove.run(row.seq);
+      removed = remove.run(row.seq).changes;
       if (opening) {
         const applied = db.prepare("UPDATE links SET status=? WHERE binding=? AND status='pending'")
           .run(result?.applied ? 'bound' : 'stale', row.binding);
@@ -359,6 +393,19 @@ export function openWorkbench({ stateDirectory, origin, token, now = Date.now, r
         }
       }
     });
+    // Only the consumer that removed this exact receipt may notify. An HTTP
+    // duplicate can be the first observed success after a network timeout.
+    if (removed && onExhausted && row.kind === 'message' && result?.can_continue === false &&
+        JSON.parse(row.body).role === 'assistant') {
+      const grant = byBinding.get(row.binding);
+      if (grant?.status !== 'bound' || grant.account !== row.account ||
+          byPhone.get(phoneKey(grant.mobile))?.binding !== row.binding) return;
+      const balance = quotaResult(result, token, grant.mobile);
+      if (balance.status !== 'deny' || !balance.billingEnabled) return;
+      try {
+        await onExhausted({ accountId: grant.account, fromUserId: grant.sender, savedAt: grant.saved }, balance);
+      } catch { warn('Mask workbench balance notice could not be sent.'); }
+    }
   }
 
   let running;
@@ -370,11 +417,10 @@ export function openWorkbench({ stateDirectory, origin, token, now = Date.now, r
     }
   }
   return {
-    bound, expired, unbindTarget, unbound, reconcile, storageKey, restoreSpaces,
+    bound, expired, unbindTarget, unbound, reconcile, storageKey, restoreSpaces, quota,
     userMessage(owner, item) { message(owner, item, 'user'); },
     assistantMessage(owner, item) {
-      const usage = replyUsage(item.usage);
-      if (usage && item.id) message(owner, item, 'assistant', usage);
+      if (item.id) message(owner, item, 'assistant', replyUsage(item.usage));
     },
     flush(signal) { return running ??= drain(signal).finally(() => { running = undefined; }); },
     close: () => db.close(),
@@ -383,12 +429,12 @@ export function openWorkbench({ stateDirectory, origin, token, now = Date.now, r
 
 // Tool discovery also registers the plugin. Only a running service owns a store.
 const services = new Map();
-export function registerWorkbench(api, { stateDirectory, stockPackage, restore }, env = process.env) {
+export function registerWorkbench(api, { stateDirectory, stockPackage, restore, onExhausted }, env = process.env) {
   const { MASK_WORKBENCH_ORIGIN: origin, MASK_WORKBENCH_TOKEN_FILE: file } = env;
   if (!origin && !file) return;
   if (!file || !isAbsolute(file) || !origin?.startsWith('https://') || !URL.canParse(origin) || new URL(origin).origin !== origin) {
     api.logger.warn('Mask workbench configuration unavailable. Check the HTTPS origin and token file.');
-    return;
+    return { quota: async () => ({ status: 'unavailable' }), storageKey: detached };
   }
   const key = digest(stateDirectory, origin);
   let store;
@@ -396,7 +442,7 @@ export function registerWorkbench(api, { stateDirectory, stockPackage, restore }
     id: 'xmy-mask-workbench', apiVersion: 2,
     start({ scheduler, logger }) {
       try {
-        store = openWorkbench({ stateDirectory, origin, token: readFileSync(file, 'utf8').trim(),
+        store = openWorkbench({ stateDirectory, origin, token: readFileSync(file, 'utf8').trim(), onExhausted,
           warn: text => logger.warn(text) });
       } catch {
         logger.warn('Mask workbench offline. Check the token file and private state directory.');
@@ -428,6 +474,7 @@ export function registerWorkbench(api, { stateDirectory, stockPackage, restore }
     get bound() { return services.get(key)?.bound; },
     get unbindTarget() { return services.get(key)?.unbindTarget; },
     get unbound() { return services.get(key)?.unbound; },
+    async quota(owner, signal) { return services.get(key)?.quota(owner, signal) ?? { status: 'unavailable' }; },
     storageKey(owner, legacy) { return services.get(key)?.storageKey(owner, legacy) ?? detached(owner); },
     expired(proof) { services.get(key)?.expired(proof); },
     userMessage(owner, item) { services.get(key)?.userMessage(owner, item); },

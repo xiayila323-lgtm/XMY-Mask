@@ -104,10 +104,11 @@ export function createWechatBindHandler({ scope, prepare, start, connect, workbe
       try { ticket.verify(body.code); } catch { return json(409, { error: 'code_not_accepted' }); }
       return json(202, ticket.view);
     }
-    if (Object.keys(body).length && !isMobileBind(body)) return json(400, { error: 'invalid_request' });
-    if (body.mobile && !workbench?.bound) return json(503, { error: 'workbench_unavailable' });
+    if (req.headers.origin !== undefined) return json(403, { error: 'forbidden' });
+    if (!isMobileBind(body)) return json(400, { error: 'invalid_request' });
+    if (!workbench?.bound) return json(503, { error: 'workbench_unavailable' });
     // Keep the authenticated phone in this request only, never in a QR, PIN request or status.
-    const notify = body.mobile && (identity => workbench.bound({ mobile: body.mobile, ...identity }));
+    const notify = identity => workbench.bound({ ...identity, mobile: body.mobile });
     const id = randomUUID();
     const controller = new AbortController();
     const deadline = AbortSignal.timeout(ttlMs);

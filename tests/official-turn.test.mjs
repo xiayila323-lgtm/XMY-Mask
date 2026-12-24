@@ -13,6 +13,7 @@ import { openWorkbench } from '../plugins/xmy-mask-native/weixin/workbench.mjs';
 import { createPersonalTools, nativeStagingRoot } from '../plugins/xmy-mask-native/personal-data.mjs';
 
 const channel = 'openclaw-weixin';
+const quotaAllowed = { ok: true, billing_enabled: true, can_continue: true, remaining_points: 1, message: '积分充足' };
 const key = (account, sender) => ['agent', 'mask', channel, account, 'direct', sender].join(':');
 
 function fixture(renderWechatText, {
@@ -218,6 +219,7 @@ if (process.env.XMY_QR_ROUTING_SDK && process.env.XMY_QR_TENCENT_DIST) {
     const workbench = openWorkbench({ stateDirectory: state, origin: 'https://workbench.example.invalid', token: 'fixture',
       now: () => 1797100000123,
       async request(url, init) {
+        if (url.endsWith('/quota')) return Response.json(quotaAllowed);
         if (url.endsWith('/message')) rows.push(JSON.parse(init.body));
         return Response.json({ ok: true, applied: true });
       } });
@@ -531,7 +533,8 @@ function reconnectFixture(t) {
   const callbacks = [];
   const wb = openWorkbench({
     stateDirectory: state, origin: 'https://workbench.example.invalid', token: 'fixture-only',
-    request: async (_, init) => {
+    request: async (url, init) => {
+      if (url.endsWith('/quota')) return Response.json(quotaAllowed);
       callbacks.push(JSON.parse(init.body));
       return Response.json({ ok: true, applied: true });
     },
@@ -556,7 +559,13 @@ function reconnectFixture(t) {
       await wb.flush();
     }
     if (!send) return;
-    assert.equal(await f.incoming(id, { From: sender, To: sender, OriginatingTo: sender, SessionKey: sessionKey }), undefined);
+    const response = await f.incoming(id, { From: sender, To: sender, OriginatingTo: sender, SessionKey: sessionKey });
+    if (mobile) assert.equal(response, undefined);
+    else {
+      // A legacy workspace still exists for migration, even though generation now requires a binding.
+      assert.equal(response.queuedFinal, true);
+      assert.match(f.replies.get(id)[0].text, /工作台绑定/u);
+    }
     return access(id, sender);
   }
   function access(id, peer) {
@@ -694,7 +703,7 @@ test('upgrade restores a verified workspace before any new chat, without re-send
   const next = access('next-im-bot', sender);
   assert.equal(next.root, old.root);
   assert.equal((await next.call({action: 'list'})).memories.length, 1);
-  assert.equal(f.replies.size, 0);
+  assert.deepEqual([...f.replies.keys()], ['legacy-im-bot']);
   const edits = f.edits();
   await wb.restoreSpaces(f.hooks.restoreWorkspace);
   assert.equal(f.edits(), edits);
@@ -873,7 +882,7 @@ const detectMime = async ({ buffer }) => buffer.subarray(0, png.length).equals(p
 
 // Tencent awaits each ingress. Advance the SDK's quiet window explicitly so
 // tests can place another message on either side of a model submission.
-function buffered(t, { generate = async () => ({ text: '处理完了' }), delivery = 'sent' } = {}) {
+function buffered(t, { generate = async () => ({ text: '处理完了' }), delivery = 'sent', quota, opc } = {}) {
   const runs = [], sent = [], input = [], output = [], reports = [], outcomes = [], waiting = new Map();
   let debouncer;
   const runtime = {
@@ -923,8 +932,8 @@ function buffered(t, { generate = async () => ({ text: '处理完了' }), delive
     } },
   };
   const f = fixture(undefined, {
-    runtime, vision: { detectMime }, report: row => reports.push(row),
-    workbench: { userMessage(_owner, row) { input.push(row); }, assistantMessage(_owner, row) { output.push(row); } },
+    runtime, opc, vision: { detectMime }, report: row => reports.push(row),
+    workbench: { quota, userMessage(_owner, row) { input.push(row); }, assistantMessage(_owner, row) { output.push(row); } },
     async send({ accountId, to, session, payloads: [payload] }) {
       const context = { channelId: channel, accountId, conversationId: to };
       const event = { to, content: payload.text };
@@ -955,6 +964,113 @@ function buffered(t, { generate = async () => ({ text: '处理完了' }), delive
   const detach = (id = 'one') => debouncer.detach(key(id, 'peer-' + id));
   return { ...f, runs, sent, input, output, reports, outcomes, receive, upload, detach, flush: id => detach(id)() };
 }
+
+test('workbench checks the merged turn once before inference, preserves uploads and rechecks after recharge', async t => {
+  const checks = [];
+  const f = buffered(t, { quota: async owner => {
+    checks.push(owner.accountId);
+    return checks.length === 1 ? { status: 'deny', message: '请先补充积分' } : { status: 'allow' };
+  } });
+  const path = await f.upload('first.png');
+  assert.equal(checks.length, 0);
+  await f.receive('看这张');
+  await f.receive('颜色怎么调');
+  await f.flush();
+  assert.deepEqual(checks, ['one']);
+  assert.equal(f.input.length, 3);
+  assert.equal(f.runs.length, 0);
+  assert.deepEqual(f.sent.map(s => s.payload.text), ['请先补充积分']);
+  assert.equal(f.output.length, 0);
+  await f.receive('再看下颜色');
+  await f.flush();
+  assert.deepEqual(checks, ['one', 'one']);
+  assert.equal(f.runs.length, 1);
+  assert.equal(f.runs[0].Body, '再看下颜色');
+  assert.equal(f.runs[0].media[0].path, path);
+  assert.equal(f.output.length, 1);
+  assert.deepEqual(f.output[0].usage, { input: 40, output: 10 });
+  assert.deepEqual(f.reports, []);
+});
+
+test('corrections during the quota call never emit a stale reply or an extra refusal', async t => {
+  const pending = Promise.withResolvers(), first = Promise.withResolvers();
+  const f = buffered(t, { quota: async () => {
+    first.resolve();
+    await pending.promise;
+    return { status: 'deny', message: '余额不足' };
+  } });
+  await f.receive('帮我看下');
+  const run = f.flush();
+  await first.promise;
+  await f.receive('看下标题');
+  pending.resolve();
+  await run;
+  await f.flush();
+  assert.equal(f.runs.length, 0);
+  assert.deepEqual(f.sent.map(s => s.payload.text), ['余额不足']);
+});
+
+test('a late digital worker result stays available without an unpaid follow-up model run', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const ready = Promise.withResolvers(), retained = [];
+  let checks = 0;
+  const f = buffered(t, {
+    quota: async () => ({ status: ++checks === 1 ? 'allow' : 'deny', message: '请充值' }),
+    opc: { material: ({ result }) => retained.push(result.reply) },
+    generate: async ctx => {
+      const owner = f.hooks.memoryOwner({ agentId: 'mask', messageChannel: channel,
+        agentAccountId: ctx.AccountId, sessionKey: ctx.SessionKey, requesterSenderId: ctx.From });
+      const turn = f.hooks.intake.turnFor(owner, f.saved.get(ctx.SessionKey).sessionId);
+      const job = turn.dispatch('opc/design', ctx.Body, () => ready.promise);
+      t.mock.timers.tick(20_000);
+      await job;
+      return { text: '正在处理' };
+    },
+  });
+  await f.receive('做海报');
+  await f.flush();
+  ready.resolve({ action: 'completed', reply: '原本的结果' });
+  await new Promise(resolve => setImmediate(resolve));
+  await f.flush();
+  assert.deepEqual(retained, ['原本的结果']);
+  assert.equal(f.runs.length, 1);
+  assert.equal(f.output.length, 1);
+  assert.match(f.sent.at(-1).payload.text, /委托已返回.*请充值/u);
+});
+
+test('quota faults stop either route without exposing errors or blocking another account', async t => {
+  const f = buffered(t, { quota: async owner => {
+    if (owner.accountId === 'one') throw Error('private data');
+    return { status: 'allow' };
+  } });
+  await f.receive('你好');
+  await f.receive('你好', 'two');
+  await Promise.all([f.flush(), f.flush('two')]);
+  assert.deepEqual(f.runs.map(x => x.AccountId), ['two']);
+  assert.match(f.sent.find(s => s.accountId === 'one').payload.text, /稍后再试/u);
+  const result = await f.receive('引用的消息', 'one', { ReplyToIsQuote: true });
+  assert.equal(result.queuedFinal, true);
+  assert.match(f.replies.get('one')[0].text, /稍后再试/u);
+  assert.equal(f.output.length, 1);
+  assert.doesNotMatch(JSON.stringify(f.reports), /private data/u);
+});
+
+test('a revoked grant cannot use a late allow response or receive a late balance notice', async t => {
+  const active = Promise.withResolvers(), done = Promise.withResolvers();
+  const f = buffered(t, { quota: async owner => { active.resolve(owner); return done.promise; } });
+  await f.receive('hi');
+  const pending = f.flush();
+  const owner = await active.promise;
+  await f.hooks.balanceNotice(owner);
+  assert.match(f.sent[0].payload.text, /下次.*充值/u);
+  assert.equal(f.output.length, 0);
+  f.json('accounts/one.json', { userId: owner.fromUserId, token: 'other', savedAt: '2026-12-02T09:00:00.000Z' });
+  done.resolve({ status: 'allow' });
+  await pending;
+  await f.hooks.balanceNotice(owner);
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.runs.length, 0);
+});
 
 test('serial WeChat input joins text first, multiple images, a document and corrections before one model call', async t => {
   const f = buffered(t);

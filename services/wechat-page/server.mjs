@@ -7,10 +7,6 @@ import { basename, join } from 'node:path';
 import { bindPath, isMobileBind, isUnbind, unbindPath } from '../../plugins/xmy-mask-native/weixin/qr-http.mjs';
 import { events } from './events.mjs';
 
-const assets = new Map([
-  ['/', 'index.html', 'text/html'], ['/page.css', 'page.css', 'text/css'],
-  ['/page.mjs', 'page.mjs', 'text/javascript'], ['/events.mjs', 'events.mjs', 'text/javascript'],
-].map(([route, file, type]) => [route, { type, body: readFileSync(new URL(file, import.meta.url)) }]));
 const live = new Set(['waiting', 'verify_required', 'connecting']);
 const ended = new Set(['connected', 'already_bound', 'expired', 'cancelled', 'failed',
   'storage_unconfirmed', 'activation_unconfirmed', 'workbench_unconfirmed']);
@@ -80,10 +76,10 @@ export function createWechatPage({ gatewayUrl, token, renderQr,
     return end(res, 502);
   }
 
-  async function verify(input, res, workbench) {
+  async function verify(input, res) {
     if (typeof input?.code !== 'string' || !/^\d+$/u.test(input.code) || Object.keys(input).length !== 2) return end(res, 400);
     const item = tickets.get(input.ticket);
-    if (!item || item.workbench !== workbench) return end(res, 404);
+    if (!item) return end(res, 404);
     if (item.status !== 'verify_required') return end(res, 409);
     const reply = await fetch(endpoint + '/' + item.id + '/verify', {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20000),
@@ -105,7 +101,7 @@ export function createWechatPage({ gatewayUrl, token, renderQr,
       const reply = await fetch(endpoint, {
         method: 'POST', signal, redirect: 'error',
         headers: { ...auth, Accept: 'text/event-stream', 'Content-Type': 'application/json' },
-        body: mobile ? JSON.stringify({ mobile }) : undefined,
+        body: JSON.stringify({ mobile }),
       });
       if (!reply.ok || !reply.headers.get('content-type')?.startsWith('text/event-stream')) {
         await reply.body?.cancel();
@@ -119,7 +115,7 @@ export function createWechatPage({ gatewayUrl, token, renderQr,
         if (event === 'qr' && !tickets.has(ticket)) {
           if (!/^[0-9a-f-]{36}$/u.test(value.id) || !value.bindKey || !Number.isFinite(Date.parse(value.expiresAt))) break;
           const image = renderQr(value.qrContent);
-          tickets.set(ticket, { id: value.id, key: value.bindKey, status: 'waiting', workbench: Boolean(mobile) });
+          tickets.set(ticket, { id: value.id, key: value.bindKey, status: 'waiting' });
           res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'X-Accel-Buffering': 'no' });
           emit('qr', { ticket, image, expiresAt: value.expiresAt });
         } else {
@@ -136,7 +132,7 @@ export function createWechatPage({ gatewayUrl, token, renderQr,
 
   async function serve(req, res) {
     res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+    res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
@@ -145,31 +141,14 @@ export function createWechatPage({ gatewayUrl, token, renderQr,
     const local = req.headers.host === localHost;
     if (!local && (!publicUrl || req.headers.host !== publicUrl.host ||
         req.headers['x-forwarded-proto'] !== 'https')) return end(res, 403);
-    const origin = local ? 'http://' + localHost : publicOrigin;
-    const asset = assets.get(req.url);
-    if (asset && req.method === 'GET') {
-      res.writeHead(200, { 'Content-Type': asset.type + '; charset=utf-8' });
-      return res.end(asset.body);
+    if (req.url === '/' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('请登录享梦游工作台，打开「微信绑定」扫码连接 Mask。');
     }
     // A browser's Origin cannot attest to a signed-in workbench account.
-    const workbench = req.headers.authorization !== undefined;
-    if (workbench) {
-      const presented = Buffer.from(req.headers.authorization);
-      if (req.method !== 'POST' || req.headers.origin !== undefined || !workbenchAuth ||
-          presented.length !== workbenchAuth.length || !timingSafeEqual(presented, workbenchAuth)) return end(res, 403);
-    } else {
-      if (req.url === unbindPath) return end(res, 403);
-      if (req.headers['x-mask-page'] !== '1' || (req.headers.origin && req.headers.origin !== origin)) return end(res, 403);
-      if (req.url === bindPath && req.method === 'HEAD') {
-        const reply = await fetch(endpoint, { method: 'HEAD', headers: auth, redirect: 'error', signal: AbortSignal.timeout(30000) });
-        return end(res, reply.status === 204 ? 204 : 503);
-      }
-      if (req.method !== 'POST' || req.headers.origin !== origin) return end(res, 403);
-      if (req.url === bindPath) {
-        if (req.headers['transfer-encoding'] || Number(req.headers['content-length'] || 0) !== 0) return end(res, 400);
-        return bind(res);
-      }
-    }
+    if (req.method !== 'POST' || req.headers.origin !== undefined || !workbenchAuth || !req.headers.authorization) return end(res, 403);
+    const presented = Buffer.from(req.headers.authorization);
+    if (presented.length !== workbenchAuth.length || !timingSafeEqual(presented, workbenchAuth)) return end(res, 403);
     if (req.url !== bindPath && req.url !== bindPath + '/verify' && req.url !== unbindPath) return end(res, 404);
     if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') return end(res, 415);
     let body = '';
@@ -180,7 +159,7 @@ export function createWechatPage({ gatewayUrl, token, renderQr,
     let input;
     try { input = JSON.parse(body); } catch { return end(res, 400); }
     if (req.url === unbindPath) return unbind(input, res);
-    if (req.url === bindPath + '/verify') return verify(input, res, workbench);
+    if (req.url === bindPath + '/verify') return verify(input, res);
     if (!isMobileBind(input)) return end(res, 400);
     return bind(res, input.mobile);
   }

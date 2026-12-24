@@ -13,6 +13,7 @@ async function fixture(t, overrides = {}) {
   const sessions = new Map();
   const calls = [];
   const handler = createWechatBindHandler({
+    workbench: { bound() {} },
     scope: () => ({ client: { connect: { scopes: ['operator.admin'] } },
       gatewayMethodDispatchAllowed: true, revalidate: async () => {} }),
     async start({ signal, onVerify }) {
@@ -36,7 +37,9 @@ async function fixture(t, overrides = {}) {
   const base = `http://127.0.0.1:${server.address().port}/api/mask/wechat/bind`;
   const request = (path = '', init = {}) => fetch(base + path, { signal: t.signal, ...init });
   async function open() {
-    const response = await request('', { method: 'POST', headers: { Accept: 'text/event-stream' } });
+    const response = await request('', { method: 'POST',
+      headers: { Accept: 'text/event-stream', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mobile: '139' + '0'.repeat(8) }) });
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-type'), /text\/event-stream/u);
     assert.match(response.headers.get('server-timing'), /^load;dur=\d+, weixin;dur=12$/u);
@@ -85,7 +88,7 @@ test('unlink rejects invalid authority and cancels only the disconnected senderâ
     invalidate(raw.userId);
     return 'unbound';
   } });
-  const deps = { connect, workbench: { unbindTarget() {}, unbound() {} } };
+  const deps = { connect, workbench: { bound() {}, unbindTarget() {}, unbound() {} } };
   const { open, unbind } = await fixture(t, deps);
   const body = JSON.stringify({ mobile: '139' + '0'.repeat(8), robot_id: 'one', binding_event_id: randomUUID() });
   const headers = { 'Content-Type': 'application/json' };
@@ -143,7 +146,7 @@ test('bind rejects non-admins before creating a QR and hides unknown sessions', 
 });
 
 test('a mobile ticket requires a configured workbench and accepts no authority overrides', options, async t => {
-  const { request, sessions } = await fixture(t);
+  const { request, sessions } = await fixture(t, { workbench: undefined });
   const post = body => request('', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const mobile = '139' + '0'.repeat(8);
   for (const invalid of [null, 0, Number(mobile), '', ' ' + mobile, '86' + mobile, mobile + 'x', [mobile]]) {
@@ -153,6 +156,16 @@ test('a mobile ticket requires a configured workbench and accepts no authority o
   for (const prefix of ['', '+86', '0086']) {
     assert.equal((await post({ mobile: prefix + mobile })).status, 503);
   }
+  assert.equal(sessions.size, 0);
+});
+
+test('even the gateway cannot open an anonymous or browser-initiated ticket', options, async t => {
+  const { request, sessions } = await fixture(t);
+  for (const body of [undefined, '{}']) {
+    assert.equal((await request('', { method: 'POST', body })).status, 400);
+  }
+  assert.equal((await request('', { method: 'POST', headers: { Origin: 'https://example.invalid' },
+    body: JSON.stringify({ mobile: '139' + '0'.repeat(8) }) })).status, 403);
   assert.equal(sessions.size, 0);
 });
 

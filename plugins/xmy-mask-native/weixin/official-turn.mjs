@@ -10,7 +10,7 @@ import { nativeSessionWorkspace } from './managed-turn.mjs';
 import { createOfficialWechatOutput, readNativeProof, retiredAccount } from './official-output.mjs';
 import { guardText, logException, ownedAttachment, redactDiagnostic } from './output.mjs';
 import { createWorkbenchReplies, recordWechatInput } from './workbench.mjs';
-import { createWechatIntake } from './intake.mjs';
+import { createWechatIntake, sendWechatPayload } from './intake.mjs';
 import { createWechatTyping } from './typing.mjs';
 
 const channel = 'openclaw-weixin';
@@ -66,6 +66,7 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
   const replies = workbench?.assistantMessage && createWorkbenchReplies(workbench, renderWechatText);
   const inbox = createOfficeInbox(stateDirectory, pluginDir, vision);
   const intake = createWechatIntake({ runtime, send, report,
+    checkQuota: workbench?.quota && checkQuota,
     prepareResult: ({ owner, sessionId, ...options }) =>
       opc.material(options, data => inbox.rememberResult(owner, sessionId, data)),
     startTyping: createWechatTyping({ stockPackage, stateDirectory, report }) });
@@ -295,6 +296,35 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     if (owner.savedAt === savedAt && owner.storageKey !== owner.sessionKey) await attachWorkspace(owner, config);
   }
 
+  // Keep account data and credit decisions outside the model and its usage
+  // receipts. A phone or grant may have changed while the request was in flight.
+  async function checkQuota(owner, verify, signal) {
+    await verify();
+    signal?.throwIfAborted();
+    let result;
+    try { result = await workbench.quota(owner, signal); }
+    catch { /* Treat faults like an unavailable reply; never log the request. */ }
+    const { cfg } = await verify();
+    signal?.throwIfAborted();
+    if (result?.status === 'allow') return;
+    if (result?.status === 'deny') {
+      return { cfg, text: result.message?.trim() || '积分已用完，充值后就能继续了。' };
+    }
+    if (result?.status === 'unlinked') return { cfg, text: '请先从工作台绑定微信，再继续使用。' };
+    logException(report, 'workbench-quota', 'Could not verify workbench quota');
+    return { cfg, text: '暂时查不到积分，请稍后再试。' };
+  }
+
+  async function balanceNotice({ accountId, fromUserId, savedAt }) {
+    const owner = pairedIdentity(accountId, fromUserId);
+    if (owner.savedAt !== savedAt) return;
+    const { cfg } = await workspaceAccess(owner, {}, () => {
+      const live = pairedIdentity(accountId, fromUserId, owner.sessionKey);
+      if (live.savedAt !== savedAt || live.storageKey !== owner.storageKey) throw Error('WeChat grant changed');
+    })();
+    await sendWechatPayload(send, cfg, owner, { text: '这次回复后积分已用完，下次使用前请先充值。' });
+  }
+
   // OpenClaw can clear both directory fields after reply_dispatch on idle
   // rollover. Restore only the same native session, never an unrelated path.
   async function resumeWorkspace(event, ctx) {
@@ -333,9 +363,8 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
         const uploads = inbox.remember(owner, sessionId, source, ordinary && intake.joining(owner, sessionId));
         const group = ordinary && (uploads.waiting || (!uploads.media.size && text?.trim() &&
           !text.trimStart().startsWith('/') && !runtime.commands?.isControlCommandMessage?.(text, context.cfg)));
-        if (workbench) {
+        if (workbench?.userMessage) {
           try {
-            if (!group && !uploads.waiting) replies?.begin(routeOwner, sessionId, event.runId);
             recordWechatInput(workbench, routeOwner, source);
           }
           catch { logException(report, 'workbench-message', 'Could not record WeChat input'); }
@@ -359,6 +388,17 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
           context.markIdle?.('message_completed');
           return stop();
         }
+        if (workbench?.quota) {
+          const notice = await checkQuota(owner, verify, context.abortSignal);
+          if (notice) {
+            for (const item of uploads.batch) item.pending = true;
+            const queuedFinal = context.dispatcher.sendFinalReply({ text: notice.text });
+            context.recordProcessed?.('completed', { reason: 'wechat_quota' });
+            context.markIdle?.('message_completed');
+            return { ...stop(), queuedFinal };
+          }
+        }
+        replies?.begin(routeOwner, sessionId, event.runId);
         if (uploads.batch.length) {
           await inbox.attachUploads(owner, sessionId, source, uploads, verify, context.abortSignal);
           context.abortSignal?.throwIfAborted();
@@ -397,7 +437,7 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     const sessionKey = event.sessionKey ?? context.sessionKey;
     if ((event.channel ?? context.channelId) !== channel || !sessionKey?.startsWith(prefix)) return;
     const payload = event.payload;
-    if (event.kind === 'final' && event.usageState?.usage) {
+    if (event.kind === 'final' && event.usageState) {
       const text = payload.isReasoning || payload.isCommentary || payload.isError ? undefined : payload.text;
       replies?.capture(sessionKey, event.usageState.sessionId, event.runId ?? context.runId, text, event.usageState.usage);
     }
@@ -496,5 +536,5 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     catch { logException(report, 'workbench-message', 'Could not record WeChat reply'); }
   }
 
-  return { reply, intake, restoreWorkspace, resumeWorkspace, memoryOwner, officeTools, prepareImages, rememberResult, deliverOpcMedia, modelOutput, normalizeReplyMedia, sending, sent };
+  return { reply, intake, restoreWorkspace, resumeWorkspace, balanceNotice, memoryOwner, officeTools, prepareImages, rememberResult, deliverOpcMedia, modelOutput, normalizeReplyMedia, sending, sent };
 }

@@ -285,6 +285,7 @@ function registerShared(api, config) {
       path.endsWith('openclaw-weixin') && path.includes('@tencent-weixin'));
     const workbench = registerWorkbench(api, { stateDirectory, stockPackage,
       restore: (...args) => stock.restoreWorkspace(...args),
+      onExhausted: grant => stock.balanceNotice(grant),
     });
     registerWechatBind(api, {
       sdk, stateDirectory, stockPackage, routingSdkPath: config.routingSdkPath, current, workbench,

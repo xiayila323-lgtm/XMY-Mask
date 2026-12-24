@@ -17,6 +17,8 @@ async function listen(t, server) {
 }
 
 const publicOrigin = 'https://msk.xmy.club';
+const workbenchHeaders = bindToken => ({ Authorization: 'Bearer ' + bindToken, 'Content-Type': 'application/json; charset=utf-8' });
+const phones = ['+86', '0086'].map((p, i) => p + '139' + '0'.repeat(7) + i);
 
 async function fixture(t, { publish = false, proxy = false, bindToken = '', workbench, unbind } = {}) {
   const pending = new Map(), checks = [];
@@ -69,10 +71,10 @@ async function fixture(t, { publish = false, proxy = false, bindToken = '', work
   const headers = { origin, 'X-Mask-Page': '1' };
   const request = (path, init) => fetch(target + path, { method: 'POST', headers, signal: t.signal, ...init });
   const verify = (ticket, code) => request(bindPath + '/verify', {
-    headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ ticket, code }),
+    headers: workbenchHeaders(bindToken), body: JSON.stringify({ ticket, code }),
   });
-  async function open(init) {
-    const response = await request(bindPath, init);
+  async function open(mobile) {
+    const response = await request(bindPath, { headers: workbenchHeaders(bindToken), body: JSON.stringify({ mobile }) });
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-type'), /text\/event-stream/u);
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -102,22 +104,22 @@ async function fixture(t, { publish = false, proxy = false, bindToken = '', work
   return { open, request, verify, pending, checks, origin, local };
 }
 
-test('only a configured HTTPS origin can use the public page, never a forwarded host hint', options, async t => {
+test('only a configured HTTPS origin can reach the proxy, never a forwarded host hint', options, async t => {
   const disabled = await fixture(t, { proxy: true });
   assert.equal((await disabled.request('/', { method: 'GET' })).status, 403);
   assert.equal((await disabled.request(bindPath, { headers: {
     origin: publicOrigin, 'X-Mask-Page': '1', 'X-Forwarded-Host': '127.0.0.1',
   } })).status, 403);
   assert.equal(disabled.pending.size, 0);
-  const { request, pending, local } = await fixture(t, { publish: true, proxy: true });
+  const bindToken = randomUUID();
+  const { request, pending, local } = await fixture(t, { publish: true, proxy: true, bindToken, workbench: { bound() {} } });
   const pageHeaders = { 'X-Mask-Page': '1' };
   assert.equal((await request('/', { method: 'GET', headers: { 'test-host': 'elsewhere.invalid' } })).status, 403);
-  for (const asset of ['/', '/page.css', '/page.mjs', '/events.mjs']) {
-    const reply = await request(asset, { method: 'GET' });
-    assert.equal(reply.status, 200);
-    assert.doesNotMatch(await reply.text(), privateFields);
+  for (const invalid of [{ 'test-host': 'elsewhere.invalid' }, { 'test-proto': 'http' }]) {
+    assert.equal((await request(bindPath, {
+      headers: { ...workbenchHeaders(bindToken), ...invalid }, body: JSON.stringify({ mobile: phones[0] }),
+    })).status, 403);
   }
-  assert.equal((await request(bindPath, { method: 'HEAD', headers: pageHeaders })).status, 204);
   for (const headers of [
     pageHeaders, { origin: publicOrigin }, { ...pageHeaders, origin: local }, { ...pageHeaders, origin: 'null' },
     { ...pageHeaders, origin: 'http://msk.xmy.club' },
@@ -128,8 +130,8 @@ test('only a configured HTTPS origin can use the public page, never a forwarded 
     assert.equal((await request(bindPath, { headers })).status, 403);
   }
   assert.equal((await fetch(local + bindPath, { method: 'POST', headers: { ...pageHeaders, origin: publicOrigin } })).status, 403);
-  assert.equal((await fetch(local + bindPath, { method: 'POST', headers: { ...pageHeaders, origin: local }, body: '{}' })).status, 400);
-  assert.equal((await fetch(local + bindPath, { method: 'HEAD', headers: pageHeaders })).status, 204);
+  assert.equal((await fetch(local + bindPath, { method: 'POST', headers: { ...pageHeaders, origin: local }, body: '{}' })).status, 403);
+  assert.equal((await fetch(local + bindPath, { method: 'HEAD', headers: pageHeaders })).status, 403);
   assert.equal(pending.size, 0);
 });
 
@@ -142,16 +144,15 @@ test('bad public origins stop startup before serving requests', () => {
 test('only the authenticated workbench backend may submit a phone and use its verification ticket', options, async t => {
   const records = [];
   const bindToken = 'fixture-secret-' + randomUUID();
-  const headers = { Authorization: 'Bearer ' + bindToken, 'Content-Type': 'application/json; charset=utf-8' };
+  const headers = workbenchHeaders(bindToken);
   const workbench = { bound: event => records.push(event) };
   const params = { proxy: true, publish: true, bindToken, workbench };
   const { open, request, verify, pending } = await fixture(t, params);
   const page = { 'X-Mask-Page': '1', origin: publicOrigin, 'Content-Type': 'application/json' };
-  const phones = ['+86', '0086'].map((p, i) => p + '139' + '0'.repeat(7) + i);
   const phone = mobile => ({ headers, body: JSON.stringify({ mobile }) });
   for (const invalid of [page, { ...headers, ...page }, { ...headers, Authorization: 'Bearer ' + randomUUID() }, {}]) {
     const reply = await request(bindPath, { ...phone(phones[0]), headers: invalid });
-    assert.ok([400, 403].includes(reply.status));
+    assert.equal(reply.status, 403);
   }
   const disabled = await fixture(t, { ...params, bindToken: '' });
   assert.equal((await disabled.request(bindPath, phone(phones[0]))).status, 403);
@@ -160,28 +161,29 @@ test('only the authenticated workbench backend may submit a phone and use its ve
   assert.equal((await request(bindPath, { headers, body: '{}' })).status, 400);
   assert.equal(pending.size, 0);
 
-  const pin = ticket => request(bindPath + '/verify', { headers, body: JSON.stringify({ ticket, code: '0091' }) });
-  const [a, b, web] = await Promise.all([open(phone(phones[0])), open(phone(phones[1])), open()]);
+  const [a, b] = await Promise.all(phones.map(open));
   a.onVerify();
-  web.onVerify();
-  await Promise.all([a.expect('verify_required'), web.expect('verify_required')]);
-  assert.equal((await verify(a.ticket, '1234')).status, 404);
-  assert.equal((await pin(web.ticket)).status, 404);
-  assert.equal((await pin(a.ticket)).status, 202);
+  await a.expect('verify_required');
+  for (const invalid of [page, { ...headers, ...page }, { ...headers, Authorization: 'Bearer ' + randomUUID() }, {}]) {
+    const reply = await request(bindPath + '/verify', {
+      headers: invalid, body: JSON.stringify({ ticket: a.ticket, code: '1234' }),
+    });
+    assert.equal(reply.status, 403);
+  }
+  assert.equal((await verify(randomUUID(), '1234')).status, 404);
+  assert.equal((await verify(a.ticket, '0091')).status, 202);
   await a.expect('waiting');
   assert.deepEqual(a.pins, ['0091']);
   assert.deepEqual(records, []);
-  web.resolve({ expired: true });
-  await web.expect('expired');
   for (const [tab, name] of [[b, 'second'], [a, 'first']]) {
     tab.resolve({ connected: true, accountId: name, userId: name + '-peer' });
     await tab.expect('connecting');
     await tab.expect('connected');
   }
-  const duplicate = await open(phone(phones[0]));
+  const duplicate = await open(phones[0]);
   duplicate.resolve({ alreadyConnected: true });
   await duplicate.expect('already_bound');
-  const expired = await open(phone(phones[1]));
+  const expired = await open(phones[1]);
   expired.resolve({ expired: true });
   await expired.expect('expired');
   assert.deepEqual(records, [
@@ -192,7 +194,7 @@ test('only the authenticated workbench backend may submit a phone and use its ve
 
 test('only a server-authenticated workbench can unbind one exact confirmed binding through the proxy', options, async t => {
   const bindToken = 'fixture-secret-' + randomUUID();
-  const headers = { Authorization: 'Bearer ' + bindToken, 'Content-Type': 'application/json; charset=utf-8' };
+  const headers = workbenchHeaders(bindToken);
   const record = { mobile: '+86139' + '0'.repeat(8), robot_id: 'wx-one', binding_event_id: randomUUID() };
   const body = JSON.stringify(record);
   const calls = [];
@@ -273,35 +275,49 @@ test('the page preserves only the existing waiting heartbeat without forwarding 
     res.write('event: qr\ndata: ' + JSON.stringify(qr) + '\n\n: fixture-secret\n\n: wait');
     res.end('ing\n\nevent: status\ndata: ' + JSON.stringify({ id, status: 'expired' }) + '\n\n');
   }));
-  const origin = await listen(t, createWechatPage({ gatewayUrl, token: 'fixture-secret', renderQr: () => 'image' }));
-  const reply = await fetch(origin + bindPath, { method: 'POST', headers: { origin, 'X-Mask-Page': '1' } });
+  const bindToken = randomUUID();
+  const origin = await listen(t, createWechatPage({ gatewayUrl, token: 'fixture-secret', bindToken, renderQr: () => 'image' }));
+  const reply = await fetch(origin + bindPath, {
+    method: 'POST', headers: workbenchHeaders(bindToken), body: JSON.stringify({ mobile: phones[0] }),
+  });
   const stream = await reply.text();
   assert.match(stream, /event: qr\ndata: .+\n\n: waiting\n\nevent: status\ndata: \{"status":"expired"\}/u);
   assert.doesNotMatch(stream, privateFields);
 });
 
-test('loading the page and rejecting foreign origins or arbitrary paths never starts login', options, async t => {
-  const { request, origin, pending } = await fixture(t);
-  const page = await request('/', { method: 'GET' });
-  assert.equal(page.status, 200);
-  assert.match(page.headers.get('content-type'), /text\/html/u);
-  assert.doesNotMatch(await page.text(), privateFields);
-  for (const headers of [{ origin }, { origin: 'https://example.invalid', 'X-Mask-Page': '1' }]) {
-    assert.ok((await request(bindPath, { headers })).status >= 400);
+test('only a plain workbench notice is public, even on loopback with no token configured', options, async t => {
+  for (const proxy of [false, true]) for (const bindToken of ['', randomUUID()]) {
+    const { request, pending, checks } = await fixture(t, { proxy, publish: proxy, bindToken, workbench: { bound() {} } });
+    const page = await request('/', { method: 'GET' });
+    assert.equal(page.status, 200);
+    assert.equal(page.headers.get('cache-control'), 'no-store');
+    assert.match(page.headers.get('content-type'), /text\/plain/u);
+    const body = await page.text();
+    assert.match(body, /工作台.*微信绑定/u);
+    assert.doesNotMatch(body, privateFields);
+    assert.doesNotMatch(body, /[<>]/u);
+    for (const path of ['/page.css', '/page.mjs', '/events.mjs', '/index.html', bindPath]) {
+      assert.equal((await request(path, { method: 'GET' })).status, 403);
+    }
+    assert.equal((await request(bindPath, { method: 'HEAD', headers: { 'X-Mask-Page': '1' } })).status, 403);
+    assert.equal((await request(bindPath)).status, 403);
+    assert.equal((await request(bindPath + '/verify')).status, 403);
+    assert.equal(pending.size, 0);
+    assert.equal(checks.length, 0);
   }
-  assert.ok((await request(bindPath + '/unknown')).status >= 400);
-  assert.equal(pending.size, 0);
 });
 
 for (const proxy of [false, true]) {
-  test(`two ${proxy ? 'public' : 'local'} tabs verify in reverse order and retire tickets`, options, async t => {
+  test(`two ${proxy ? 'public' : 'local'} workbench requests verify in reverse order and retire tickets`, options, async t => {
     await checkConcurrentTabs(t, proxy);
   });
 }
 
 async function checkConcurrentTabs(t, proxy) {
-  const { open, verify, checks, request } = await fixture(t, { publish: proxy, proxy });
-  const [a, b] = await Promise.all([open(), open()]);
+  const { open, verify, checks, request } = await fixture(t, {
+    publish: proxy, proxy, bindToken: randomUUID(), workbench: { bound() {} },
+  });
+  const [a, b] = await Promise.all(phones.map(open));
   assert.notEqual(a.ticket, b.ticket);
   assert.notEqual(a.image, b.image);
   a.onVerify();
@@ -320,7 +336,7 @@ async function checkConcurrentTabs(t, proxy) {
     await tab.expect('waiting');
     assert.deepEqual(tab.pins, [pin]);
   }
-  b.resolve({ connected: true });
+  b.resolve({ connected: true, accountId: 'second', userId: 'second-peer' });
   await b.expect('connecting');
   await b.expect('connected');
   a.resolve({ expired: true });
@@ -332,9 +348,9 @@ async function checkConcurrentTabs(t, proxy) {
   assert.equal(checks.length, 2);
 }
 
-test('closing one tab aborts only its own pending login and retires its ticket', options, async t => {
-  const { open, verify, checks } = await fixture(t);
-  const [a, b] = await Promise.all([open(), open()]);
+test('closing one workbench request aborts only its own pending login and retires its ticket', options, async t => {
+  const { open, verify, checks } = await fixture(t, { bindToken: randomUUID(), workbench: { bound() {} } });
+  const [a, b] = await Promise.all(phones.map(open));
   const aborted = once(a.signal, 'abort', { signal: t.signal });
   await a.cancel();
   await aborted;

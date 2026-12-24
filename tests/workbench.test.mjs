@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { openWorkbench, recordWechatInput, registerWorkbench } from '../plugins/xmy-mask-native/weixin/workbench.mjs';
+import { createWorkbenchReplies, openWorkbench, recordWechatInput, registerWorkbench } from '../plugins/xmy-mask-native/weixin/workbench.mjs';
 
 const origin = 'https://workbench.example.invalid';
 const token = 'fixture-only';
@@ -25,12 +25,12 @@ function directory(t, close) {
   return dir;
 }
 
-function fixture(t, reply = success) {
+function fixture(t, reply = success, onExhausted) {
   let store;
   const stateDirectory = directory(t, () => store?.close());
   const calls = [], warnings = [];
   let clock = start;
-  const opts = { stateDirectory, origin, token, warn: value => warnings.push(value), now: () => clock,
+  const opts = { stateDirectory, origin, token, onExhausted, warn: value => warnings.push(value), now: () => clock,
     async request(url, init) {
       calls.push({ url, ...init, data: JSON.parse(init.body) });
       return reply(calls.at(-1), calls.length);
@@ -113,7 +113,7 @@ test('assistant usage stays with the delivered message across retries and restar
   assert.equal(f.calls[3].body, sent.body);
 });
 
-test('assistant usage requires valid counters, a current binding and safe message content', async t => {
+test('assistant messages omit unknown or inconsistent usage and retain real zeros, binding and content checks', async t => {
   const f = fixture(t);
   const a = bind('one');
   f.wb.bound(a);
@@ -125,13 +125,153 @@ test('assistant usage requires valid counters, a current binding and safe messag
   send('negative', { ...counts, cacheRead: -1 });
   send('string', { ...counts, input: '23' });
   send('bad-total', { ...counts, total: 1.5 });
+  send('mismatch', { ...counts, total: 26 });
+  send('overflow', { ...counts, input: 2 ** 32 });
+  send('unavailable', { ...counts, usageReport: { state: 'unavailable' } });
   send('secret', counts, '验证码 123456');
   send('empty', counts, '');
   send('stale', counts, '收到', { ...owner(a), savedAt: 'expired' });
+  send('zero', { input: 0, output: 0 });
   send('valid', counts);
   await f.wb.flush();
+  assert.equal(f.calls.length, 11);
+  for (const { data } of f.calls.slice(1, -2)) {
+    assert.equal(data.role, 'assistant');
+    assert.equal(data.content, '收到');
+    assert.ok(!('usage' in data));
+  }
+  assert.deepEqual(f.calls.at(-2).data.usage, { input_tokens: 0, output_tokens: 0, total_tokens: 0 });
+  assert.deepEqual(f.calls.at(-1).data.usage, { input_tokens: 23, output_tokens: 4, total_tokens: 27 });
+});
+
+test('a delivered reply without reported usage is recorded once after the WeChat receipt', async t => {
+  const f = fixture(t), a = bind('one'), peer = owner(a);
+  const replies = createWorkbenchReplies(f.wb, text => text);
+  f.wb.bound(a);
+  replies.begin(peer, 'session', 'run');
+  replies.capture(peer.sessionKey, 'session', 'run', '收到');
+  await replies.sending(peer, 'run', '收到');
+  await f.wb.flush();
+  assert.equal(f.calls.length, 1);
+  for (let i = 0; i < 2; i++) {
+    replies.sent({ to: a.senderId, runId: 'run', content: '收到', success: true }, peer);
+  }
+  await f.wb.flush();
   assert.equal(f.calls.length, 2);
-  assert.deepEqual(f.calls[1].data.usage, { input_tokens: 23, output_tokens: 4, total_tokens: 27 });
+  assert.equal(f.calls[1].data.content, '收到');
+  assert.ok(!('usage' in f.calls[1].data));
+});
+
+const allowed = { ok: true, billing_enabled: true, can_continue: true, remaining_points: 1.23, message: '可用' };
+const denied = { ...allowed, can_continue: false, remaining_points: 0, message: '积分已用完，请充值。' };
+
+test('quota checks only the confirmed mobile and rechecks every round, independently of the outbox', async t => {
+  const a = bind('one'), peer = owner(a);
+  let result = denied;
+  const f = fixture(t, call => call.url.endsWith('/quota') ? Response.json(result) : success());
+  assert.equal((await f.wb.quota(peer)).status, 'unlinked');
+  f.wb.bound(a);
+  assert.equal((await f.wb.quota(peer)).status, 'unavailable');
+  await f.wb.flush();
+  for (const changes of [{ savedAt: 'old' }, { fromUserId: 'other' }]) {
+    assert.equal((await f.wb.quota({ ...peer, ...changes })).status, 'unavailable');
+  }
+  assert.equal(f.calls.length, 1);
+  f.wb.userMessage(peer, user);
+  assert.deepEqual(await f.wb.quota({ ...peer, mobile: bind('other', '2').mobile }),
+    { status: 'deny', billingEnabled: true, remainingPoints: 0, message: denied.message });
+  const call = f.calls[1];
+  assert.equal(call.url, origin + '/api/mask/robot/quota');
+  assert.equal(call.method, 'POST');
+  assert.equal(call.redirect, 'error');
+  assert.equal(call.headers.Authorization, 'Bearer ' + token);
+  assert.equal(call.headers['Content-Type'], 'application/json; charset=utf-8');
+  assert.deepEqual(call.data, { mobile: a.mobile });
+  result = allowed;
+  assert.equal((await f.wb.quota(peer)).status, 'allow');
+  result = { ...allowed, billing_enabled: false, remaining_points: 0 };
+  assert.equal((await f.wb.quota(peer)).status, 'allow');
+  result = { ...denied, message: denied.message + a.mobile + ' ' + token };
+  const redacted = (await f.wb.quota(peer)).message;
+  assert.ok(redacted.startsWith(denied.message) && !redacted.includes(a.mobile) && !redacted.includes(token));
+  await f.wb.flush();
+  assert.deepEqual(f.calls.map(c => c.url.split('/').at(-1)), ['bind', 'quota', 'quota', 'quota', 'quota', 'message']);
+});
+
+test('quota failures and stale grants cannot allow a model run or become queued retries', async t => {
+  const a = bind('one'), peer = owner(a);
+  const gate = Promise.withResolvers();
+  let reply;
+  const f = fixture(t, call => call.url.endsWith('/quota') ? reply(call) : success());
+  f.wb.bound(a);
+  await f.wb.flush();
+  for (const failure of [
+    () => { throw Error('timeout ' + token); },
+    () => Response.json(allowed, { status: 503 }),
+    () => new Response('not json'),
+    ...Object.keys(allowed).map(key => () => Response.json({ ...allowed, [key]: undefined })),
+    ...[{ ok: false }, { can_continue: 'true' }, { remaining_points: -1 }, { billing_enabled: 0 }].map(
+      patch => () => Response.json({ ...allowed, ...patch })),
+  ]) {
+    reply = failure;
+    assert.deepEqual(await f.wb.quota(peer), { status: 'unavailable' });
+  }
+  const cancel = new AbortController();
+  reply = ({ signal }) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+  const interrupted = f.wb.quota(peer, cancel.signal);
+  cancel.abort();
+  assert.deepEqual(await interrupted, { status: 'unavailable' });
+  reply = () => gate.promise;
+  const pending = f.wb.quota(peer);
+  f.wb.expired(a);
+  gate.resolve(Response.json(allowed));
+  assert.deepEqual(await pending, { status: 'unavailable' });
+  const before = f.calls.length;
+  f.advance(60000);
+  f.restart();
+  await f.wb.flush();
+  assert.equal(f.calls.length, before + 1);
+  assert.equal(f.calls.at(-1).data.status, 'expired');
+  assert.doesNotMatch(JSON.stringify(f.warnings), new RegExp(token + '|' + a.mobile));
+});
+
+test('only the current assistant receipt notifies exhaustion and notice failure cannot replay a charge', async t => {
+  const notices = [], a = bind('one'), b = bind('two', '2');
+  const f = fixture(t, ({ data }) => data.status ? success() : Response.json(denied),
+    async (identity, result) => { notices.push([identity, result]); throw Error('notice ' + token); });
+  f.wb.bound(a);
+  f.wb.bound(b);
+  await f.wb.flush();
+  f.wb.userMessage(owner(a), user);
+  const item = { ...user, usage: { input: 3, output: 1 } };
+  f.wb.assistantMessage(owner(a), item);
+  f.wb.assistantMessage(owner(b), item);
+  f.wb.expired(b);
+  await f.wb.flush();
+  f.restart();
+  f.wb.assistantMessage(owner(a), item);
+  await f.wb.flush();
+  assert.equal(f.calls.filter(c => c.data.role === 'assistant').length, 2);
+  assert.deepEqual(notices, [[{ accountId: a.accountId, fromUserId: a.senderId, savedAt: a.savedAt },
+    { status: 'deny', billingEnabled: true, remainingPoints: 0, message: denied.message }]]);
+  assert.ok(!JSON.stringify(f.warnings).includes(token));
+});
+
+test('an accepted but lost message response can notify once on a duplicate acknowledgment', async t => {
+  const a = bind('one'), notices = [];
+  const f = fixture(t, ({ data }, n) => {
+    if (data.status) return success();
+    if (n === 2) throw Error('Lost response');
+    return Response.json({ ...denied, duplicate: true });
+  }, identity => notices.push(identity.accountId));
+  f.wb.bound(a);
+  f.wb.assistantMessage(owner(a), { ...user, usage: { input: 5, output: 2 } });
+  await f.wb.flush();
+  assert.deepEqual(notices, []);
+  f.advance(1000);
+  await Promise.all([f.wb.flush(), f.wb.flush()]);
+  assert.deepEqual(notices, [a.accountId]);
+  assert.equal(f.calls[1].body, f.calls[2].body);
 });
 
 test('only an applied binding with the precise native grant can reuse a durable phone space', async t => {
@@ -364,12 +504,17 @@ test('gateway service registers only with valid private configuration and runs o
   const api = { registerService: s => { service = s; }, logger: { warn: value => warnings.push(value) } };
   const cfg = { MASK_WORKBENCH_ORIGIN: origin, MASK_WORKBENCH_TOKEN_FILE: file };
   assert.equal(registerWorkbench(api, { stateDirectory }, {}), undefined);
-  assert.equal(registerWorkbench(api, { stateDirectory }, { ...cfg, MASK_WORKBENCH_ORIGIN: 'http://example.invalid' }), undefined);
+  const invalid = registerWorkbench(api, { stateDirectory }, { ...cfg, MASK_WORKBENCH_ORIGIN: 'http://example.invalid' });
+  assert.equal((await invalid.quota(owner(bind('one')))).status, 'unavailable');
   assert.equal(service, undefined);
-  t.mock.method(globalThis, 'fetch', async (url, init) => { calls.push([url, JSON.parse(init.body)]); return success(); });
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    calls.push([url, JSON.parse(init.body)]);
+    return url.endsWith('/quota') ? Response.json(allowed) : success();
+  });
   const wb = registerWorkbench(api, { stateDirectory }, cfg);
   const ctx = { scheduler: { signal: t.signal, schedule: job => jobs.set(job.id, job) }, logger: api.logger };
   assert.equal(wb.bound, undefined);
+  assert.equal((await wb.quota(owner(bind('one')))).status, 'unavailable');
   service.start(ctx);
   wb.bound(bind('one'));
   await jobs.get('callbacks').run();
@@ -391,8 +536,10 @@ test('gateway service registers only with valid private configuration and runs o
   await jobs.get('callbacks').run();
   assert.equal(calls[2][1].role, 'assistant');
   assert.equal(calls[2][1].usage.total_tokens, 15);
+  assert.equal((await tools.quota(owner(bind('one')))).status, 'allow');
+  assert.equal(calls[3][0], origin + '/api/mask/robot/quota');
   wb.expired(bind('one'));
   await jobs.get('callbacks').run();
-  assert.equal(calls[3][1].status, 'expired');
+  assert.equal(calls[4][1].status, 'expired');
   assert.ok(!warnings.join(' ').includes(token));
 });
