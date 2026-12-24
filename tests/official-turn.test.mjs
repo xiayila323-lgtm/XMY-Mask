@@ -527,9 +527,13 @@ test('native WeChat turns use personal memory without a business identifier', as
 
 function reconnectFixture(t) {
   const state = mkdtempSync(join(tmpdir(), 'mask-reconnect-'));
+  const callbacks = [];
   const wb = openWorkbench({
     stateDirectory: state, origin: 'https://workbench.example.invalid', token: 'fixture-only',
-    request: async () => Response.json({ ok: true, applied: true }),
+    request: async (_, init) => {
+      callbacks.push(JSON.parse(init.body));
+      return Response.json({ ok: true, applied: true });
+    },
   });
   t.after(() => {
     wb.close();
@@ -568,7 +572,7 @@ function reconnectFixture(t) {
         { channelId: channel, accountId: id, conversationId: peer, sessionKey }),
     };
   }
-  return { f, wb, connect, access, sender };
+  return { f, wb, connect, access, sender, callbacks };
 }
 
 if (process.env.XMY_QR_ROUTING_SDK) test('only WeChat idles after 15 minutes of actual inactivity', async () => {
@@ -612,6 +616,25 @@ test('native WeChat rollover restores only the original owner workspace and keep
   assert.equal(readFileSync(join(after.root, 'plan.txt'), 'utf8'), '云南亲子团');
   await f.incoming('two');
   assert.equal((await access('two', 'peer-two').call(get)).status, 'not_found');
+});
+
+test('explicit unbind keeps private memory and files for the verified phone even after a robot ID change', async t => {
+  const { wb, connect, callbacks } = reconnectFixture(t);
+  const mobile = '139' + '0'.repeat(8);
+  const original = await connect('first-im-bot', mobile);
+  const get = { action: 'get', key: 'nickname' };
+  assert.equal((await original.call({ ...get, action: 'save', text: 'initial' })).status, 'saved');
+  writeFileSync(join(original.root, 'private.txt'), 'keep');
+  const first = callbacks[0];
+  wb.unbound({ mobile, robot_id: first.robot_id, binding_event_id: first.event_id });
+  await wb.flush();
+  const other = await connect('other-im-bot', '138' + '0'.repeat(8));
+  assert.notEqual(other.root, original.root);
+  assert.equal((await other.call(get)).status, 'not_found');
+  const back = await connect('next-im-bot', '0086' + mobile);
+  assert.equal(back.root, original.root);
+  assert.equal((await back.call(get)).memory.text, 'initial');
+  assert.equal(readFileSync(join(back.root, 'private.txt'), 'utf8'), 'keep');
 });
 
 test('verified workbench reconnect retains legacy memory and files but sends only through the new bot', async t => {

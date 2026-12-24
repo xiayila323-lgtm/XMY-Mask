@@ -70,8 +70,45 @@ async function fixture(t, overrides = {}) {
     }
     return { id, headers: { 'x-mask-bind-key': bindKey }, expect, cancel: () => reader.cancel(), ...sessions.get(qrContent) };
   }
-  return { request, open, sessions, calls };
+  const unbind = init => fetch(new URL('/api/mask/wechat/unbind', base), { method: 'POST', signal: t.signal, ...init });
+  return { request, open, sessions, calls, unbind };
 }
+
+test('unlink rejects invalid authority and cancels only the disconnected sender’s outstanding scans', options, async t => {
+  const attached = [];
+  const connect = Object.assign(async (login, assertCurrent) => {
+    await assertCurrent();
+    attached.push(login.userId);
+    return 'connected';
+  }, { async unbind(input, check, invalidate) {
+    await check();
+    invalidate(raw.userId);
+    return 'unbound';
+  } });
+  const deps = { connect, workbench: { unbindTarget() {}, unbound() {} } };
+  const { open, unbind } = await fixture(t, deps);
+  const body = JSON.stringify({ mobile: '139' + '0'.repeat(8), robot_id: 'one', binding_event_id: randomUUID() });
+  const headers = { 'Content-Type': 'application/json' };
+  const revoked = await fixture(t, { ...deps, scope: () => ({ gatewayMethodDispatchAllowed: true,
+    client: { connect: { scopes: ['operator.admin'] } }, hasCurrentClientAuthority: () => false }) });
+  assert.equal((await revoked.unbind({ body, headers })).status, 403);
+  assert.equal((await unbind({ body, headers: { ...headers, Origin: 'https://example.invalid' } })).status, 403);
+  assert.equal((await unbind({ method: 'HEAD' })).status, 405);
+  assert.equal((await unbind({ body })).status, 415);
+  assert.equal((await unbind({ body: '{}', headers })).status, 400);
+  const [stale, other] = await Promise.all([open(), open()]);
+  assert.deepEqual(await (await unbind({ headers, body })).json(), { ok: true, status: 'unbound' });
+  stale.resolve(raw);
+  await stale.expect('cancelled');
+  other.resolve({ ...raw, userId: 'other' });
+  await other.expect('connecting');
+  await other.expect('connected');
+  const fresh = await open();
+  fresh.resolve(raw);
+  await fresh.expect('connecting');
+  await fresh.expect('connected');
+  assert.deepEqual(attached, ['other', raw.userId]);
+});
 
 test('only an authorized HEAD can prepare the module without opening a ticket', options, async t => {
   let calls = 0;

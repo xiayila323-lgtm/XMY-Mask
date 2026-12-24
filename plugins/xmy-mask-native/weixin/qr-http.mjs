@@ -1,11 +1,19 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 
 export const bindPath = '/api/mask/wechat/bind';
+export const unbindPath = '/api/mask/wechat/unbind';
 const route = /^\/api\/mask\/wechat\/bind(?:\/([a-f0-9-]{36})(\/verify)?)?$/u;
 
+const validMobile = mobile => typeof mobile === 'string' && /^(?:\+86|0086)?1[3-9]\d{9}$/u.test(mobile);
 export function isMobileBind(body) {
-  return typeof body?.mobile === 'string' && /^(?:\+86|0086)?1[3-9]\d{9}$/u.test(body.mobile) &&
-    Object.keys(body).length === 1;
+  return validMobile(body?.mobile) && Object.keys(body).length === 1;
+}
+
+export function isUnbind(body) {
+  return validMobile(body?.mobile) && Object.keys(body).length === 3 &&
+    typeof body.robot_id === 'string' && /^(?:[a-z0-9][a-z0-9._-]{0,127}|wx:[a-f0-9]{64})$/u.test(body.robot_id) &&
+    typeof body.binding_event_id === 'string' &&
+    /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u.test(body.binding_event_id);
 }
 
 async function input(req) {
@@ -24,6 +32,10 @@ async function input(req) {
 // No detached task borrows an operator's authority after the response ends.
 export function createWechatBindHandler({ scope, prepare, start, connect, workbench, logger, ttlMs = 300_000 }) {
   const tickets = new Map();
+  // Only confirmations from a QR requested after disconnection may reconnect
+  // that sender. Other people scanning at the same time are unaffected.
+  const scans = new Set();
+  const invalidate = sender => { for (const scan of scans) scan.add(sender); };
   return async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -39,11 +51,12 @@ export function createWechatBindHandler({ scope, prepare, start, connect, workbe
       return json(403, { error: 'forbidden' });
     }
     const owner = auth.client.authenticatedUserProfile?.profileId;
+    const unlink = req.url === unbindPath;
     const match = route.exec(req.url);
     const missing = () => json(404, { error: 'not_found' });
-    if (!match) return missing();
-    const [, lookup, verification] = match;
-    if (!lookup && req.method === 'HEAD' && prepare) {
+    if (!match && !unlink) return missing();
+    const [, lookup, verification] = match ?? [];
+    if (!unlink && !lookup && req.method === 'HEAD' && prepare) {
       await auth.revalidate?.();
       if (auth.hasCurrentClientAuthority?.() === false || auth.signal?.aborted) return json(403, { error: 'forbidden' });
       prepare();
@@ -56,8 +69,29 @@ export function createWechatBindHandler({ scope, prepare, start, connect, workbe
       res.setHeader('Allow', method);
       return json(405, { error: 'method_not_allowed' });
     }
+    if (unlink && req.headers.origin !== undefined) return json(403, { error: 'forbidden' });
+    if (unlink && req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+      return json(415, { error: 'unsupported_media_type' });
+    }
     let body;
     try { body = await input(req); } catch { return json(400, { error: 'invalid_request' }); }
+    if (unlink) {
+      if (!isUnbind(body)) return json(400, { error: 'invalid_request' });
+      if (!workbench?.unbindTarget || !workbench.unbound || !connect?.unbind) return json(503, { error: 'workbench_unavailable' });
+      const check = async () => {
+        await auth.revalidate?.();
+        if (auth.hasCurrentClientAuthority?.() === false || auth.signal?.aborted || res.destroyed || res.writableEnded) {
+          throw Error('Disconnected');
+        }
+      };
+      try { await check(); } catch { return json(403, { error: 'forbidden' }); }
+      try {
+        const status = await connect.unbind(body, check, invalidate);
+        if (status === 'unbound') return json(200, { ok: true, status });
+        if (status === 'binding_mismatch') return json(409, { error: status });
+      } catch { /* Do not disclose account details or Gateway errors. */ }
+      return json(503, { error: 'disconnect_unconfirmed' });
+    }
     await auth.revalidate?.();
     if (lookup) {
       const ticket = tickets.get(lookup);
@@ -85,7 +119,11 @@ export function createWechatBindHandler({ scope, prepare, start, connect, workbe
     // Some native admin clients share a profile. The URL alone cannot be
     // used to observe another login or submit a PIN on its behalf.
     const ticket = { owner, view, key: randomBytes(24).toString('base64url') };
+    const disconnected = new Set();
+    scans.add(disconnected);
+    let confirmedSender;
     const assertCurrent = async () => {
+      if (disconnected.has(confirmedSender)) cancel();
       signal.throwIfAborted();
       await auth.revalidate?.();
       if (auth.hasCurrentClientAuthority?.() === false || res.destroyed || res.writableEnded) throw Error('Disconnected');
@@ -118,6 +156,7 @@ export function createWechatBindHandler({ scope, prepare, start, connect, workbe
       res.write('event: qr\ndata: ' + JSON.stringify({ ...view, expiresAt, bindKey: ticket.key, qrContent: login.qrContent }) + '\n\n');
       heartbeat = setInterval(() => res.write(': waiting\n\n'), 15_000).unref();
       const result = await login.result;
+      confirmedSender = result.userId;
       delete ticket.verify;
       await assertCurrent();
       if (result.alreadyConnected) {
@@ -135,6 +174,7 @@ export function createWechatBindHandler({ scope, prepare, start, connect, workbe
       if (!res.headersSent) return json(503, { error: 'binding_unavailable' });
       emit(deadline.aborted ? 'expired' : controller.signal.aborted ? 'cancelled' : 'failed');
     } finally {
+      scans.delete(disconnected);
       clearInterval(heartbeat);
       res.removeListener('close', cancel);
       cancel();

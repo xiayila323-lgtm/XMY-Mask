@@ -268,7 +268,10 @@ function registerShared(api, config) {
     const workbench = registerWorkbench(api, { stateDirectory, stockPackage,
       restore: (...args) => stock.restoreWorkspace(...args),
     });
-    registerWechatBind(api, { sdk, stateDirectory, stockPackage, routingSdkPath: config.routingSdkPath, current, workbench });
+    registerWechatBind(api, {
+      sdk, stateDirectory, stockPackage, routingSdkPath: config.routingSdkPath, current, workbench,
+      onDisconnect: sessionKey => stock.intake?.stopped({ sessions: [{ agentId: 'mask', sessionKey }] }),
+    });
     let markdownModule;
     // Match Tencent's sendText filter before approving any exact-text delivery.
     renderWechatText = async text => {

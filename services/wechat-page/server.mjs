@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
-import { bindPath, isMobileBind } from '../../plugins/xmy-mask-native/weixin/qr-http.mjs';
+import { bindPath, isMobileBind, isUnbind, unbindPath } from '../../plugins/xmy-mask-native/weixin/qr-http.mjs';
 import { events } from './events.mjs';
 
 const assets = new Map([
@@ -14,6 +14,10 @@ const assets = new Map([
 const live = new Set(['waiting', 'verify_required', 'connecting']);
 const ended = new Set(['connected', 'already_bound', 'expired', 'cancelled', 'failed',
   'storage_unconfirmed', 'activation_unconfirmed', 'workbench_unconfirmed']);
+const unbindErrors = new Map([
+  ['invalid_request', 400], ['forbidden', 403], ['binding_mismatch', 409],
+  ['workbench_unavailable', 503], ['disconnect_unconfirmed', 503],
+]);
 
 function localRenderer(plugin) {
   // Use the same local QR library as the installed WeChat plugin. No remote QR service.
@@ -59,6 +63,22 @@ export function createWechatPage({ gatewayUrl, token, renderQr,
   const auth = { Authorization: 'Bearer ' + token };
   const workbenchAuth = bindToken && Buffer.from('Bearer ' + bindToken);
   const end = (res, status) => res.writeHead(status).end();
+
+  async function unbind(input, res) {
+    const json = (status, body) => res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(body));
+    if (!isUnbind(input)) return json(400, { error: 'invalid_request' });
+    const reply = await fetch(gatewayUrl + unbindPath, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30000),
+      headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify(input),
+    });
+    // Do not expose Gateway headers, diagnostic text or account metadata.
+    const data = await reply.json();
+    if (reply.status === 200 && data?.ok === true && data.status === 'unbound') {
+      return json(200, { ok: true, status: 'unbound' });
+    }
+    if (unbindErrors.get(data?.error) === reply.status) return json(reply.status, { error: data.error });
+    return end(res, 502);
+  }
 
   async function verify(input, res, workbench) {
     if (typeof input?.code !== 'string' || !/^\d+$/u.test(input.code) || Object.keys(input).length !== 2) return end(res, 400);
@@ -138,6 +158,7 @@ export function createWechatPage({ gatewayUrl, token, renderQr,
       if (req.method !== 'POST' || req.headers.origin !== undefined || !workbenchAuth ||
           presented.length !== workbenchAuth.length || !timingSafeEqual(presented, workbenchAuth)) return end(res, 403);
     } else {
+      if (req.url === unbindPath) return end(res, 403);
       if (req.headers['x-mask-page'] !== '1' || (req.headers.origin && req.headers.origin !== origin)) return end(res, 403);
       if (req.url === bindPath && req.method === 'HEAD') {
         const reply = await fetch(endpoint, { method: 'HEAD', headers: auth, redirect: 'error', signal: AbortSignal.timeout(30000) });
@@ -149,8 +170,8 @@ export function createWechatPage({ gatewayUrl, token, renderQr,
         return bind(res);
       }
     }
-    if (req.url !== bindPath && req.url !== bindPath + '/verify') return end(res, 404);
-    if (req.headers['content-type']?.split(';')[0] !== 'application/json') return end(res, 415);
+    if (req.url !== bindPath && req.url !== bindPath + '/verify' && req.url !== unbindPath) return end(res, 404);
+    if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') return end(res, 415);
     let body = '';
     for await (const chunk of req) {
       body += chunk;
@@ -158,6 +179,7 @@ export function createWechatPage({ gatewayUrl, token, renderQr,
     }
     let input;
     try { input = JSON.parse(body); } catch { return end(res, 400); }
+    if (req.url === unbindPath) return unbind(input, res);
     if (req.url === bindPath + '/verify') return verify(input, res, workbench);
     if (!isMobileBind(input)) return end(res, 400);
     return bind(res, input.mobile);

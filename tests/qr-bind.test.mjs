@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { createMaskConnector, registerWechatBind } from '../plugins/xmy-mask-native/weixin/qr-bind.mjs';
 import { createOfficialWechatTurn } from '../plugins/xmy-mask-native/weixin/official-turn.mjs';
+import { readNativeProof } from '../plugins/xmy-mask-native/weixin/official-output.mjs';
 import { openWorkbench } from '../plugins/xmy-mask-native/weixin/workbench.mjs';
 import { loadWechatRole, nativeSessionWorkspace } from '../plugins/xmy-mask-native/weixin/managed-turn.mjs';
 
@@ -33,6 +34,10 @@ function files(root) {
     saveWeixinAccount: (id, data) => writeFileSync(file(id), JSON.stringify({ ...data, savedAt: new Date().toISOString() })),
     registerWeixinAccountId: id => writeFileSync(index, JSON.stringify([...(read(index) || []), id])),
     unregisterWeixinAccountId: id => writeFileSync(index, JSON.stringify(read(index).filter(x => x !== id))),
+    clearWeixinAccount(id) {
+      for (const suffix of ['', '.sync', '.context-tokens']) rmSync(file(id + suffix), { force: true });
+      rmSync(join(dirname(root), 'credentials', channel + '-' + id + '-allowFrom.json'), { force: true });
+    },
   };
 }
 
@@ -43,21 +48,28 @@ async function fixture(t) {
   const temp = realpathSync(tmpdir());
   const stateDirectory = realpathSync(mkdtempSync(join(temp, 'mask-bind-')));
   const root = join(stateDirectory, channel);
-  let sdk = localSdk, accounts;
+  let sdk = localSdk, accounts, clearContextTokensForAccount = () => {};
+  let resolveFrameworkAllowFromPath = id => join(stateDirectory, 'credentials', channel + '-' + id + '-allowFrom.json');
   const before = process.env.OPENCLAW_STATE_DIR;
+  const beforeOAuth = process.env.OPENCLAW_OAUTH_DIR;
   t.after(() => {
     if (before === undefined) delete process.env.OPENCLAW_STATE_DIR;
     else process.env.OPENCLAW_STATE_DIR = before;
+    if (beforeOAuth === undefined) delete process.env.OPENCLAW_OAUTH_DIR;
+    else process.env.OPENCLAW_OAUTH_DIR = beforeOAuth;
     if (dirname(stateDirectory) === temp) rmSync(stateDirectory, { recursive: true, force: true });
   });
   // Optional local compatibility run. Never write credentials to the live installation.
   if (process.env.XMY_QR_ROUTING_SDK && process.env.XMY_QR_TENCENT_DIST) {
     process.env.OPENCLAW_STATE_DIR = stateDirectory;
+    process.env.OPENCLAW_OAUTH_DIR = join(stateDirectory, 'credentials');
     const dist = process.env.XMY_QR_TENCENT_DIST;
     sdk = await import(pathToFileURL(process.env.XMY_QR_ROUTING_SDK));
     const storage = await import(pathToFileURL(join(dist, 'src/storage/state-dir.js')));
     assert.equal(storage.resolveStateDir(), stateDirectory);
     accounts = await import(pathToFileURL(join(dist, 'src/auth/accounts.js')));
+    ({ clearContextTokensForAccount } = await import(pathToFileURL(join(dist, 'src/messaging/inbound.js'))));
+    ({ resolveFrameworkAllowFromPath } = await import(pathToFileURL(join(dist, 'src/auth/pairing.js'))));
   } else accounts = files(root);
   const publicWorkspace = join(stateDirectory, 'shared');
   mkdirSync(publicWorkspace);
@@ -80,7 +92,8 @@ async function fixture(t) {
     online.add(id);
   }
   const deps = {
-    sdk, accounts, stateDirectory, current, getConfig: async () => ({ ret: 0 }),
+    sdk, accounts, stateDirectory, current, clearContextTokensForAccount, resolveFrameworkAllowFromPath,
+    getConfig: async () => ({ ret: 0 }),
     async mutate({ afterWrite, mutate }) {
       assert.deepEqual(afterWrite, { mode: 'auto' });
       const draft = structuredClone(cfg);
@@ -90,6 +103,7 @@ async function fixture(t) {
     },
     async rpc(method, params) {
       assert.equal(params.channel, channel);
+      if (method === 'channels.stop') return { stopped: online.delete(params.accountId), accountId: params.accountId };
       if (method === 'channels.start') {
         started.push(params.accountId);
         online.add(params.accountId);
@@ -448,10 +462,112 @@ test('config publication conflicts leave the new account and all old routes unto
   assert.deepEqual(started, []);
 });
 
+async function boundFixture(t) {
+  const { deps, root, route, mutations } = await fixture(t);
+  const events = [], stopped = [], cancelled = [];
+  const workbench = openWorkbench({ stateDirectory: deps.stateDirectory, origin: 'https://workbench.example.invalid',
+    token: 'fixture-only', request: async (_, init) => {
+      events.push(JSON.parse(init.body));
+      return Response.json({ ok: true, applied: true });
+    } });
+  const mobile = '139' + '0'.repeat(8), id = 'old-im-bot';
+  const notify = proof => workbench.bound({ mobile, ...proof });
+  const owner = () => ({ accountId: id, fromUserId: login('old').userId, sessionKey: route('old').sessionKey,
+    savedAt: deps.accounts.loadWeixinAccount(id).savedAt });
+  notify({ accountId: id, senderId: owner().fromUserId, savedAt: owner().savedAt });
+  await workbench.flush();
+  const input = { mobile: '+86' + mobile, robot_id: id, binding_event_id: events[0].event_id };
+  const connector = (rpc = deps.rpc) => createMaskConnector({ ...deps, workbench,
+    onDisconnect: key => cancelled.push(key),
+    async rpc(method, params) {
+      if (method === 'channels.stop') stopped.push(params.accountId);
+      return rpc(method, params);
+    },
+  });
+  return { deps, root, workbench, input, connector, events, stopped, cancelled, owner, notify, mutations };
+}
+
+test('unbind targets one listener, revokes its proof, and a verified rescan restores the phone workspace', async t => {
+  const f = await boundFixture(t);
+  const { root, deps, workbench, input, owner, events } = f;
+  try {
+    const original = owner(), id = original.accountId, connect = f.connector();
+    const space = workbench.storageKey(original);
+    const workspace = nativeSessionWorkspace(deps.current(), deps.stateDirectory, space, true);
+    const note = join(workspace, 'notes.txt');
+    writeFileSync(note, 'keep');
+    const other = join(root, 'accounts/other-im-bot.json'), otherBefore = readFileSync(other);
+    const context = join(root, 'accounts', id + '.context-tokens.json');
+    const sync = join(root, 'accounts', id + '.sync.json');
+    const allow = deps.resolveFrameworkAllowFromPath(id);
+    mkdirSync(dirname(allow), { recursive: true });
+    writeFileSync(context, JSON.stringify({ [original.fromUserId]: 'fixture' }));
+    writeFileSync(sync, '{}');
+    writeFileSync(allow, '{}');
+    assert.equal(readNativeProof(deps.stateDirectory, original).savedAt, original.savedAt);
+    for (const bad of [{ mobile: '138' + '0'.repeat(8) }, { robot_id: 'other-im-bot' }]) {
+      assert.equal(await connect.unbind({ ...input, ...bad }, check), 'binding_mismatch');
+    }
+    assert.deepEqual(f.stopped, []);
+    assert.deepEqual(await Promise.all([connect.unbind(input, check), connect.unbind(input, check)]), ['unbound', 'unbound']);
+    assert.deepEqual(f.stopped, [id]);
+    assert.deepEqual(f.cancelled, [original.sessionKey]);
+    assert.throws(() => readNativeProof(deps.stateDirectory, original));
+    for (const file of [context, sync, allow, join(root, 'accounts', id + '.json')]) assert.ok(!existsSync(file));
+    assert.deepEqual(deps.accounts.listIndexedWeixinAccountIds(), ['other-im-bot']);
+    assert.deepEqual(readFileSync(other), otherBefore);
+    assert.notEqual(workbench.storageKey(original), space);
+    workbench.userMessage(original, { content: 'after disconnect', time: Date.now() + 100 });
+    assert.equal(await connect(login('old'), check, f.notify), 'connected');
+    assert.notEqual(workbench.storageKey(owner()), space);
+    await workbench.flush();
+    assert.deepEqual(events.map(x => x.status), ['bound', 'unbound', 'bound']);
+    assert.equal(workbench.storageKey(owner()), space);
+    assert.equal(readFileSync(note, 'utf8'), 'keep');
+    assert.equal(await connect.unbind(input, check), 'binding_mismatch');
+    assert.deepEqual(f.stopped, [id]);
+    assert.equal(f.mutations.length, 0);
+  } finally { workbench.close(); }
+});
+
+test('a retry after interruption between account cleanup and callback resumes without stopping twice', async t => {
+  const { connector, input, workbench, events, stopped } = await boundFixture(t);
+  try {
+    const connect = connector();
+    const done = workbench.unbound;
+    workbench.unbound = () => { throw Error('callback unavailable'); };
+    await assert.rejects(connect.unbind(input, check), /callback unavailable/);
+    workbench.unbound = done;
+    assert.equal(await connect.unbind(input, check), 'unbound');
+    await workbench.flush();
+    assert.deepEqual(events.map(e => e.status), ['bound', 'unbound']);
+    assert.deepEqual(stopped, [input.robot_id]);
+  } finally { workbench.close(); }
+});
+
+test('a stop that leaves a listener running or races new credentials cannot remove a grant', async t => {
+  const { deps, connector, input, workbench, events } = await boundFixture(t);
+  try {
+    const stuck = connector((method, params) => method === 'channels.stop' ? { stopped: true } : deps.rpc(method, params));
+    assert.equal(await stuck.unbind(input, check), 'disconnect_unconfirmed');
+    const changed = connector(async (method, params) => {
+      if (method === 'channels.stop') deps.accounts.saveWeixinAccount(params.accountId, { userId: login('old').userId, token: 'newer' });
+      return deps.rpc(method, params);
+    });
+    assert.equal(await changed.unbind(input, check), 'binding_mismatch');
+    assert.equal(deps.accounts.loadWeixinAccount(input.robot_id).token, 'newer');
+    assert.equal(deps.accounts.listIndexedWeixinAccountIds().length, 2);
+    await workbench.flush();
+    assert.deepEqual(events.map(e => e.status), ['bound']);
+  } finally { workbench.close(); }
+});
+
 test('the native plugin route uses only the authenticated Gateway admin surface', () => {
   const routes = [];
   registerWechatBind({ registerHttpRoute(route) { routes.push(route); } }, { stockPackage: '/unused', routingSdkPath: '/sdk/routing.js' });
-  assert.equal(routes.length, 1);
-  const { path, match, auth, gatewayRuntimeScopeSurface } = routes[0];
-  assert.deepEqual([path, match, auth, gatewayRuntimeScopeSurface], ['/api/mask/wechat/bind', 'prefix', 'gateway', 'trusted-operator']);
+  assert.deepEqual(routes.map(({ path, match, auth, gatewayRuntimeScopeSurface }) =>
+    [path, match, auth, gatewayRuntimeScopeSurface]), [
+    ['/api/mask/wechat/bind', 'prefix', 'gateway', 'trusted-operator'],
+    ['/api/mask/wechat/unbind', 'exact', 'gateway', 'trusted-operator'],
+  ]);
 });

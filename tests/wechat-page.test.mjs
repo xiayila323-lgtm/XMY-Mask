@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, request as forward } from 'node:http';
 import { test } from 'node:test';
-import { bindPath, createWechatBindHandler } from '../plugins/xmy-mask-native/weixin/qr-http.mjs';
+import { bindPath, createWechatBindHandler, unbindPath } from '../plugins/xmy-mask-native/weixin/qr-http.mjs';
 import { createWechatPage } from '../services/wechat-page/server.mjs';
 
 const options = { timeout: 10_000 };
@@ -18,12 +18,18 @@ async function listen(t, server) {
 
 const publicOrigin = 'https://msk.xmy.club';
 
-async function fixture(t, { publish = false, proxy = false, bindToken = '', workbench } = {}) {
+async function fixture(t, { publish = false, proxy = false, bindToken = '', workbench, unbind } = {}) {
   const pending = new Map(), checks = [];
   const token = 'fixture-secret-' + randomUUID();
   // Exercise the actual binding protocol, replacing only Tencent login and account registration.
+  async function connect(login, assertCurrent, notify) {
+    await assertCurrent();
+    await notify?.({ accountId: login.accountId, senderId: login.userId });
+    return 'connected';
+  }
+  connect.unbind = unbind;
   const handler = createWechatBindHandler({
-    workbench,
+    workbench, connect,
     scope: () => ({ gatewayMethodDispatchAllowed: true, client: { connect: { scopes: ['operator.admin'] } } }),
     prepare() {},
     async start({ signal, onVerify }) {
@@ -33,11 +39,6 @@ async function fixture(t, { publish = false, proxy = false, bindToken = '', work
       pending.set(qrContent, { signal, onVerify, pins, resolve });
       signal.addEventListener('abort', () => reject(signal.reason), { once: true });
       return { qrContent, result, verify: code => pins.push(code) };
-    },
-    async connect(login, assertCurrent, notify) {
-      await assertCurrent();
-      await notify?.({ accountId: login.accountId, senderId: login.userId });
-      return 'connected';
     },
   });
   const gatewayUrl = await listen(t, createServer((req, res) => {
@@ -187,6 +188,81 @@ test('only the authenticated workbench backend may submit a phone and use its ve
     { mobile: phones[1], accountId: 'second', senderId: 'second-peer' },
     { mobile: phones[0], accountId: 'first', senderId: 'first-peer' },
   ]);
+});
+
+test('only a server-authenticated workbench can unbind one exact confirmed binding through the proxy', options, async t => {
+  const bindToken = 'fixture-secret-' + randomUUID();
+  const headers = { Authorization: 'Bearer ' + bindToken, 'Content-Type': 'application/json; charset=utf-8' };
+  const record = { mobile: '+86139' + '0'.repeat(8), robot_id: 'wx-one', binding_event_id: randomUUID() };
+  const body = JSON.stringify(record);
+  const calls = [];
+  const params = {
+    publish: true, proxy: true, bindToken, workbench: { unbindTarget() {}, unbound() {} },
+    async unbind(input, assertCurrent) {
+      await assertCurrent();
+      calls.push(input);
+      return 'unbound';
+    },
+  };
+  const { request, pending } = await fixture(t, params);
+  const page = { 'X-Mask-Page': '1', origin: publicOrigin, 'Content-Type': 'application/json' };
+  for (const invalid of [page, { ...headers, origin: publicOrigin }, { ...headers, Authorization: 'Bearer wrong' }, {}]) {
+    assert.equal((await request(unbindPath, { headers: invalid, body })).status, 403);
+  }
+  const disabled = await fixture(t, { ...params, bindToken: '' });
+  assert.equal((await disabled.request(unbindPath, { headers, body })).status, 403);
+  assert.equal((await request(unbindPath, { headers, method: 'GET' })).status, 403);
+  assert.equal((await request(unbindPath + '?id=1', { headers, body })).status, 404);
+  assert.equal((await request(unbindPath, { headers: { Authorization: headers.Authorization }, body })).status, 415);
+  assert.equal((await request(unbindPath, { headers, body: '{' })).status, 400);
+  for (const input of [{ mobile: record.mobile }, { ...record, binding_event_id: '' }, { ...record, extra: true }]) {
+    assert.equal((await request(unbindPath, { headers, body: JSON.stringify(input) })).status, 400);
+  }
+  assert.deepEqual(calls, []);
+  const reply = await request(unbindPath, { headers, body });
+  assert.equal(reply.status, 200);
+  assert.equal(reply.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await reply.json(), { ok: true, status: 'unbound' });
+  assert.deepEqual(calls, [record]);
+  assert.equal(pending.size, 0);
+});
+
+test('unbind only returns known gateway outcomes and strips private values', options, async t => {
+  const token = 'fixture-secret-' + randomUUID(), bindToken = 'fixture-secret-' + randomUUID();
+  const body = JSON.stringify({ mobile: '139' + '0'.repeat(8), robot_id: 'wx-one', binding_event_id: randomUUID() });
+  let upstream;
+  const gatewayUrl = await listen(t, createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    assert.equal(req.url, '/api/mask/wechat/unbind');
+    assert.equal(req.method, 'POST');
+    assert.equal(req.headers.authorization, 'Bearer ' + token);
+    assert.equal(req.headers.origin, undefined);
+    assert.deepEqual(JSON.parse(raw), JSON.parse(body));
+    res.writeHead(upstream.status, { 'Content-Type': 'application/json', 'X-Internal': token });
+    res.end(upstream.data);
+  }));
+  const local = await listen(t, createWechatPage({ gatewayUrl, token, bindToken }));
+  const request = () => fetch(local + unbindPath, {
+    method: 'POST', headers: { Authorization: 'Bearer ' + bindToken, 'Content-Type': 'application/json' }, body,
+  });
+  for (const [status, expected] of [
+    [200, { ok: true, status: 'unbound' }], [400, { error: 'invalid_request' }], [403, { error: 'forbidden' }],
+    [409, { error: 'binding_mismatch' }], [503, { error: 'workbench_unavailable' }], [503, { error: 'disconnect_unconfirmed' }],
+  ]) {
+    upstream = { status, data: JSON.stringify({ ...expected, token, body }) };
+    const reply = await request();
+    assert.equal(reply.status, status);
+    assert.equal(reply.headers.get('x-internal'), null);
+    assert.deepEqual(await reply.json(), expected);
+  }
+  for (const [status, data] of [[409, token], [409, JSON.stringify({ error: token })], [503, '{"error":"forbidden"}'],
+    [200, '{"ok":true}'], [200, '{"ok":false,"status":"unbound"}'], [500, '{}']]) {
+    upstream = { status, data };
+    const reply = await request();
+    assert.equal(reply.status, 502);
+    assert.doesNotMatch(await reply.text(), privateFields);
+  }
 });
 
 test('the page preserves only the existing waiting heartbeat without forwarding private comments', options, async t => {

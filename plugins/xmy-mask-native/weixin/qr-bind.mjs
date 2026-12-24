@@ -4,7 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { nativeSessionWorkspace } from './managed-turn.mjs';
-import { bindPath, createWechatBindHandler } from './qr-http.mjs';
+import { bindPath, createWechatBindHandler, unbindPath } from './qr-http.mjs';
 import { createQrLogins } from './qr-login.mjs';
 
 const channel = 'openclaw-weixin';
@@ -77,7 +77,7 @@ function checkedIndex(root, accounts) {
   return ids;
 }
 
-function previousBot(root, accounts, ids, accountId, userId) {
+function accountGrant(root, accounts, accountId) {
   // A retired account can still have its original credentials, sync cursor and
   // workspace. Only an intact account file can establish who owned that ID.
   const file = join(root, 'accounts', accountId + '.json');
@@ -88,12 +88,11 @@ function previousBot(root, accounts, ids, accountId, userId) {
     if (!valid(auth?.token) || !valid(auth.userId) || !isDeepStrictEqual(accounts.loadWeixinAccount(accountId), auth)) {
       throw Error('Incomplete existing account');
     }
-    if (!ids.includes(accountId) && ids.some(id => accounts.loadWeixinAccount(id)?.userId === auth.userId)) {
-      throw Error('Conflicting WeChat accounts');
-    }
-    return { id: accountId, auth };
+    return auth;
   }
-  if (ids.includes(accountId)) throw Error('Missing WeChat account');
+}
+
+function requireCleanAccount(root, accounts, accountId) {
   for (const id of [accountId, accounts.deriveRawAccountId?.(accountId)].filter(Boolean)) {
     if (['.json', '.context-tokens.json', '.sync.json'].some(ext => entry(join(root, 'accounts', id + ext))) ||
         entry(join(dirname(root), 'credentials', channel + '-' + id + '-allowFrom.json'))) {
@@ -101,6 +100,18 @@ function previousBot(root, accounts, ids, accountId, userId) {
     }
   }
   if (accounts.loadWeixinAccount(accountId)) throw Error('Legacy WeChat credentials present');
+}
+
+function previousBot(root, accounts, ids, accountId, userId) {
+  const auth = accountGrant(root, accounts, accountId);
+  if (auth) {
+    if (!ids.includes(accountId) && ids.some(id => accounts.loadWeixinAccount(id)?.userId === auth.userId)) {
+      throw Error('Conflicting WeChat accounts');
+    }
+    return { id: accountId, auth };
+  }
+  if (ids.includes(accountId)) throw Error('Missing WeChat account');
+  requireCleanAccount(root, accounts, accountId);
   let previous;
   for (const id of ids) {
     const old = accounts.loadWeixinAccount(id);
@@ -112,7 +123,8 @@ function previousBot(root, accounts, ids, accountId, userId) {
   return previous;
 }
 
-export function createMaskConnector({ sdk, accounts, stateDirectory, current, mutate, rpc, getConfig, workbench }) {
+export function createMaskConnector({ sdk, accounts, stateDirectory, current, mutate, rpc, getConfig, workbench,
+  clearContextTokensForAccount, resolveFrameworkAllowFromPath, onDisconnect }) {
   const root = join(stateDirectory, channel);
   async function status() {
     const snapshot = await rpc('channels.status', { channel, probe: false });
@@ -258,28 +270,81 @@ export function createMaskConnector({ sdk, accounts, stateDirectory, current, mu
     }
     return 'activation_unconfirmed';
   }
-  // Tencent uses a read-modify-write account index. Serialize registration,
-  // never the QR scans or the user's confirmation.
+  async function detach(input, assertCurrent, invalidate) {
+    await assertCurrent();
+    const grant = workbench.unbindTarget(input);
+    if (!grant) return 'binding_mismatch';
+    const { accountId, senderId, savedAt } = grant;
+    const ids = checkedIndex(root, accounts);
+    const auth = accountGrant(root, accounts, accountId);
+    const stopped = async () => !(await status()).some(row => row.accountId === accountId && row.running !== false);
+    const clean = () => {
+      requireCleanAccount(root, accounts, accountId);
+      if (entry(resolveFrameworkAllowFromPath(accountId))) throw Error('WeChat authorization remains');
+    };
+    // The process may have stopped between native cleanup and the durable
+    // callback. Finish that transition without stopping a new listener.
+    if (!auth && !ids.includes(accountId)) {
+      if (!await stopped()) return 'disconnect_unconfirmed';
+      await assertCurrent();
+      if (checkedIndex(root, accounts).includes(accountId)) return 'binding_mismatch';
+      clean();
+      workbench.unbound(input);
+      return 'unbound';
+    }
+    const route = target(sdk, current(), accountId, senderId);
+    if (grant.status !== 'bound' || route.agentId !== 'mask' || !route.sessionKey ||
+        auth?.userId !== senderId || auth.savedAt !== savedAt) {
+      return 'binding_mismatch';
+    }
+    const unchanged = () => isDeepStrictEqual(workbench.unbindTarget(input), grant) &&
+      isDeepStrictEqual(checkedIndex(root, accounts), ids) &&
+      isDeepStrictEqual(accountGrant(root, accounts, accountId), auth) &&
+      target(sdk, current(), accountId, senderId).sessionKey === route.sessionKey;
+    // A successful stop RPC alone is insufficient. A live monitor keeps its
+    // startup token, and an indexed account may be started again by the host.
+    if (!await stop(accountId) || !await stopped()) return 'disconnect_unconfirmed';
+    await assertCurrent();
+    if (!unchanged()) return 'binding_mismatch';
+    const remaining = ids.filter(id => id !== accountId);
+    accounts.unregisterWeixinAccountId(accountId);
+    if (!isDeepStrictEqual(checkedIndex(root, accounts), remaining)) return 'disconnect_unconfirmed';
+    onDisconnect?.(route.sessionKey);
+    invalidate?.(senderId);
+    clearContextTokensForAccount(accountId);
+    accounts.clearWeixinAccount(accountId);
+    // Tencent cleanup is best effort. Check that re-login can start cleanly.
+    clean();
+    workbench.unbound(input);
+    return 'unbound';
+  }
+
+  // Tencent uses a read-modify-write account index. Serialize registration
+  // and disconnection, never the QR scans or the user's confirmation.
   let tail = Promise.resolve();
-  return (login, assertCurrent, notify) => {
-    const next = tail.then(() => attach(login, assertCurrent, notify));
+  const serialize = operation => (...args) => {
+    const next = tail.then(() => operation(...args));
     tail = next.then(() => {}, () => {});
     return next;
   };
+  return Object.assign(serialize(attach), { unbind: serialize(detach) });
 }
 
-export function registerWechatBind(api, { sdk, stateDirectory, stockPackage, routingSdkPath, current, workbench }) {
+export function registerWechatBind(api, { sdk, stateDirectory, stockPackage, routingSdkPath, current, workbench, onDisconnect }) {
   if (!stockPackage || !api.registerHttpRoute) return;
   const host = dirname(routingSdkPath);
   let handler;
   async function create() {
-    const [{ getPluginRuntimeGatewayRequestScope }, { dispatchGatewayMethod }, accounts, storage] = await Promise.all([
+    const [{ getPluginRuntimeGatewayRequestScope }, { dispatchGatewayMethod }, accounts, storage, inbound, pairing] = await Promise.all([
       load(join(host, 'plugin-runtime.js')), load(join(host, 'gateway-method-runtime.js')),
       load(join(stockPackage, 'dist/src/auth/accounts.js')), load(join(stockPackage, 'dist/src/storage/state-dir.js')),
+      load(join(stockPackage, 'dist/src/messaging/inbound.js')), load(join(stockPackage, 'dist/src/auth/pairing.js')),
     ]);
     if (relative(stateDirectory, storage.resolveStateDir())) throw Error('WeChat state mismatch');
     const connect = createMaskConnector({
-      sdk, accounts, stateDirectory, current, workbench,
+      sdk, accounts, stateDirectory, current, workbench, onDisconnect,
+      clearContextTokensForAccount: inbound.clearContextTokensForAccount,
+      resolveFrameworkAllowFromPath: pairing.resolveFrameworkAllowFromPath,
       async getConfig(params) {
         const { getConfig } = await load(join(stockPackage, 'dist/src/api/api.js'));
         return getConfig(params);
@@ -296,11 +361,13 @@ export function registerWechatBind(api, { sdk, stateDirectory, stockPackage, rou
       ...createQrLogins({ stockPackage, stateDirectory }),
     });
   }
-  api.registerHttpRoute({
-    path: bindPath, auth: 'gateway', match: 'prefix', gatewayRuntimeScopeSurface: 'trusted-operator',
+  const admin = {
+    auth: 'gateway', gatewayRuntimeScopeSurface: 'trusted-operator',
     async handler(req, res) {
       handler ??= create().catch(() => { handler = undefined; throw Error('Mask binding unavailable'); });
       return (await handler)(req, res);
     },
-  });
+  };
+  api.registerHttpRoute({ ...admin, path: bindPath, match: 'prefix' });
+  api.registerHttpRoute({ ...admin, path: unbindPath, match: 'exact' });
 }

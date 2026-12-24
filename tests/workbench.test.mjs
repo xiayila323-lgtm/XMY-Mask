@@ -170,6 +170,28 @@ test('only an applied binding with the precise native grant can reuse a durable 
   assert.equal(key(bind('public')), owner(bind('public')).sessionKey);
 });
 
+test('unbind matches a confirmed event, phone and public robot digest and survives a service restart', async t => {
+  const f = fixture(t);
+  const a = bind('a'.repeat(140)), b = bind('second');
+  f.wb.bound(a);
+  f.wb.bound(b);
+  await f.wb.flush();
+  const [first, second] = f.calls.map(c => c.data);
+  const input = { mobile: '0086' + a.mobile, robot_id: first.robot_id, binding_event_id: first.event_id };
+  assert.match(input.robot_id, /^wx:/u);
+  assert.equal(f.wb.unbindTarget({ ...input, binding_event_id: second.event_id }), undefined);
+  assert.equal(f.wb.unbindTarget(input).accountId, a.accountId);
+  f.wb.unbound(input);
+  f.restart();
+  f.wb.unbound(input);
+  assert.equal(f.wb.unbindTarget(input).status, 'unbound');
+  assert.equal(f.wb.unbindTarget({ ...input, robot_id: second.robot_id, binding_event_id: second.event_id }).status, 'bound');
+  await f.wb.flush();
+  assert.deepEqual(f.calls.map(c => c.data.status), ['bound', 'bound', 'unbound']);
+  assert.equal(f.calls[2].data.robot_id, first.robot_id);
+  assert.notEqual(f.calls[2].data.event_id, first.event_id);
+});
+
 test('timeouts, 503 and duplicate acknowledgments keep the exact bytes after reopening', async t => {
   const f = fixture(t, (_, n) => {
     if (n === 1) throw Error('connection closed ' + token);

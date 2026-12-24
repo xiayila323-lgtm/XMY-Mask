@@ -5,7 +5,7 @@ import { isAbsolute, join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { redactDiagnostic } from './output.mjs';
-import { isMobileBind } from './qr-http.mjs';
+import { isMobileBind, isUnbind } from './qr-http.mjs';
 
 const digest = (...ids) => createHash('sha256').update(JSON.stringify(ids)).digest('hex');
 const robot = id => id.length <= 128 ? id : 'wx:' + digest(id);
@@ -161,6 +161,7 @@ export function openWorkbench({ stateDirectory, origin, token, now = Date.now, r
     'UPDATE outbox SET attempt=0, due=0 WHERE due=-1',
   ].join(';'));
   const find = db.prepare('SELECT * FROM links WHERE account=?');
+  const byBinding = db.prepare('SELECT * FROM links WHERE binding=?');
   const byPhone = db.prepare('SELECT owner, binding FROM personal_spaces WHERE phone_key=?');
   const claimed = db.prepare('SELECT 1 FROM personal_spaces WHERE owner=?');
   const phoneKey = mobile => digest(origin, mobile.slice(-11));
@@ -257,6 +258,24 @@ export function openWorkbench({ stateDirectory, origin, token, now = Date.now, r
     if (active(row) && row.sender === senderId && row.saved === savedAt) retire(row, 'expired');
   }
 
+  // The original bound.event_id identifies one grant even if a phone has
+  // several robots. Never derive a native file path from the caller's robot_id.
+  function unbindTarget(input) {
+    if (!isUnbind(input)) return;
+    const row = byBinding.get(input.binding_event_id);
+    if (!row || !['bound', 'unbound'].includes(row.status) || robot(row.account) !== input.robot_id ||
+        phoneKey(row.mobile) !== phoneKey(input.mobile)) return;
+    return { accountId: row.account, senderId: row.sender, savedAt: row.saved, status: row.status };
+  }
+
+  function unbound(input) {
+    const grant = unbindTarget(input);
+    if (!grant) throw Error('Workbench binding changed');
+    if (grant.status === 'bound') retire(find.get(grant.accountId), 'unbound');
+    // Leave personal_spaces intact. Only a new applied binding for this phone
+    // can attach its stored owner to a new WeChat session.
+  }
+
   function message(owner, item, role, usage) {
     const row = find.get(owner.accountId);
     if (!active(row) || row.sender !== owner.fromUserId || row.saved !== owner.savedAt || !owner.sessionKey) return;
@@ -351,7 +370,7 @@ export function openWorkbench({ stateDirectory, origin, token, now = Date.now, r
     }
   }
   return {
-    bound, expired, reconcile, storageKey, restoreSpaces,
+    bound, expired, unbindTarget, unbound, reconcile, storageKey, restoreSpaces,
     userMessage(owner, item) { message(owner, item, 'user'); },
     assistantMessage(owner, item) {
       const usage = replyUsage(item.usage);
@@ -407,6 +426,8 @@ export function registerWorkbench(api, { stateDirectory, stockPackage, restore }
   });
   return {
     get bound() { return services.get(key)?.bound; },
+    get unbindTarget() { return services.get(key)?.unbindTarget; },
+    get unbound() { return services.get(key)?.unbound; },
     storageKey(owner, legacy) { return services.get(key)?.storageKey(owner, legacy) ?? detached(owner); },
     expired(proof) { services.get(key)?.expired(proof); },
     userMessage(owner, item) { services.get(key)?.userMessage(owner, item); },
