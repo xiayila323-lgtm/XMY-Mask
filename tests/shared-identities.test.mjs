@@ -399,7 +399,10 @@ test('Mask reviews OPC results before submitting selected originals to the verif
     assert.match(data.appendSystemContext, /xmy_mask_capabilities/u);
     assert.match(data.appendSystemContext, /xmy_mask_dispatch/u);
     assert.match(data.appendSystemContext, /只有确需专业服务时才澄清需求/u);
-    assert.match(data.appendSystemContext.split('\n').at(-1), /提问或交办.*闲聊不揽活/u);
+    const chatGuidance = data.appendSystemContext.split('\n').at(-1);
+    assert.match(chatGuidance, /提问或交办.*闲聊不揽活.*主动延伸话题/u);
+    assert.match(chatGuidance, /真好奇就问.*不必每次都以提问结尾/u);
+    assert.doesNotMatch(chatGuidance, /绝不补第二句|不要用疑问句|整条消息只发一句/u);
     assert.doesNotMatch(data.appendSystemContext, /先结合上文弄清本轮要解决什么/u);
     assert.match(data.appendSystemContext, /先问.*等.*补充/u);
     assert.match(data.appendSystemContext, /周边.*自己/u);

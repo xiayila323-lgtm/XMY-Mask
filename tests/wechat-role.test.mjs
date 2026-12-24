@@ -44,7 +44,8 @@ test('existing and new WeChat workspaces share role updates and rollback without
   assert.deepEqual(a, b);
   assert.equal(a[0].content, 'AGENTS-v2\n\nCAPABILITIES-v1');
   assert.equal(a[1].content, soul);
-  assert.match(a[1].content, /能自然说完就停/u);
+  assert.match(a[1].content, /顺着细节聊开去.*聊得起劲就多聊几句.*自然收住/u);
+  assert.doesNotMatch(a[1].content, /说到笑点就停/u);
   assert.match(a[1].content, /只想吐槽/u);
   assert.match(a[1].content, /xmy-net-slang/u);
   assert.doesNotMatch(a[1].content, /geng8\.com|cnmeme\.wiki/u);
