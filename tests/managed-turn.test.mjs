@@ -19,9 +19,10 @@ test('local coaching resources are shared without OPC and working drafts remain 
     const turn = projectManagedMaskTurn(config, { accountId, principalId: accountId }, state);
     const [skills] = turn.skills.load.extraDirs;
     assert.equal(skills, shared);
-    for (const name of ['xmy-channel-sales', 'xmy-mentor-90d', 'xmy-office']) {
+    for (const name of ['xmy-channel-sales', 'xmy-mentor-90d', 'xmy-office', 'xmy-net-slang']) {
       const content = readFileSync(join(skills, name, 'SKILL.md'), 'utf8');
       assert.ok(content.includes('name: ' + name));
+      if (name === 'xmy-net-slang') assert.match(content, /web_fetch/u);
       if (name === 'xmy-mentor-90d') assert.doesNotMatch(content, /最近一次，身边的人找你帮忙办什么事/u);
       if (name === 'xmy-channel-sales') assert.doesNotMatch(content, /周二下午可以试试小型摄影交流|你最想知道谁能带着做/u);
     }

@@ -46,6 +46,8 @@ test('existing and new WeChat workspaces share role updates and rollback without
   assert.equal(a[1].content, soul);
   assert.match(a[1].content, /能自然说完就停/u);
   assert.match(a[1].content, /只想吐槽/u);
+  assert.match(a[1].content, /xmy-net-slang/u);
+  assert.doesNotMatch(a[1].content, /geng8\.com|cnmeme\.wiki/u);
   assert.deepEqual(await load('one', originals), a);
   assert.notEqual(workspace('two'), old);
   assert.deepEqual(readdirSync(workspace('two')), []);
@@ -111,7 +113,7 @@ test('WeChat management boundaries leave native business tools, local learning a
     assert.equal(call('exec', { host: 'gateway' }).block, true);
     assert.equal(call('exec', { host: 'sandbox', elevated: true }).block, true);
     assert.equal(call('exec', { host: 'sandbox' }), undefined);
-    for (const name of ['read', 'edit', 'write', 'pdf', 'code_execution', 'web_search', 'browser', 'image_generate',
+    for (const name of ['read', 'edit', 'write', 'pdf', 'code_execution', 'web_search', 'web_fetch', 'browser', 'image_generate',
       'view_image', 'skills_read', 'skill_workshop', 'personal_instructions', 'xmy_mask_memory', 'xmy_mask_files',
       'xmy_mask_capabilities', 'xmy_mask_dispatch', 'xmy_mask_notifications', 'xmy_mask_office', 'xmy_mask_office_read',
       'message', 'session_status']) {
