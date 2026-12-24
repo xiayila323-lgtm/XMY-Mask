@@ -10,6 +10,7 @@ import { nativeSessionWorkspace } from './managed-turn.mjs';
 import { createOfficialWechatOutput, readNativeProof, retiredAccount } from './official-output.mjs';
 import { guardText, logException, ownedAttachment, redactDiagnostic } from './output.mjs';
 import { createWorkbenchReplies, recordWechatInput } from './workbench.mjs';
+import { createWechatIntake } from './intake.mjs';
 
 const channel = 'openclaw-weixin';
 const prefix = 'agent:mask:' + channel + ':';
@@ -58,11 +59,12 @@ function hasWorkspace(entry, workspace) {
     workspaceModes.has(entry.permissionMode);
 }
 
-export function createOfficialWechatTurn({ stateDirectory, current, resolve, session, route, report, opc, workbench, pluginDir, vision, renderWechatText = text => text }) {
+export function createOfficialWechatTurn({ stateDirectory, current, resolve, session, route, report, opc, workbench, pluginDir, vision, runtime, send, renderWechatText = text => text }) {
   const reminders = createOfficialWechatOutput({ stateDirectory, current, resolve, activeTurn: () => undefined, report });
   const approvedReplies = new Map();
   const replies = workbench?.assistantMessage && createWorkbenchReplies(workbench, renderWechatText);
   const inbox = createOfficeInbox(stateDirectory, pluginDir, vision);
+  const intake = createWechatIntake({ runtime, send, report });
 
   const routeFor = (config, accountId, fromUserId) =>
     route({ cfg: config, channel, accountId, peer: { kind: 'direct', id: fromUserId } });
@@ -311,27 +313,46 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
       const owner = pairedIdentity(source.AccountId, source.From, key, context.cfg);
       const sessionId = await attachWorkspace(owner, context.cfg);
       if (event.sendPolicy === 'allow' && !event.isTailDispatch) {
-        const uploads = inbox.remember(owner, sessionId, source);
+        const { storageKey, ...routeOwner } = owner;
+        if (intake?.claim(source, owner, sessionId)) return;
+        const text = source.agentText ?? source.Body;
+        // Leave commands, explicit quotes, transcribed audio and captioned
+        // messages in their original native turn with all provider metadata.
+        const ordinary = intake && !event.suppressUserDelivery && !event.shouldRouteToOriginating &&
+          !event.toolsAllow && !event.images?.length && !event.suppressReplyLifecycle &&
+          !source.ReplyToIsQuote && !source.Transcript && !event.inboundAudio;
+        const uploads = inbox.remember(owner, sessionId, source, ordinary && intake.joining(owner, sessionId));
+        const group = ordinary && (uploads.waiting || (!uploads.media.size && text?.trim() &&
+          !text.trimStart().startsWith('/') && !runtime.commands?.isControlCommandMessage?.(text, context.cfg)));
         if (workbench) {
-          const { storageKey, ...routeOwner } = owner;
           try {
-            if (!uploads.waiting) replies?.begin(routeOwner, sessionId, event.runId);
+            if (!group && !uploads.waiting) replies?.begin(routeOwner, sessionId, event.runId);
             recordWechatInput(workbench, routeOwner, source);
           }
           catch { logException(report, 'workbench-message', 'Could not record WeChat input'); }
         }
-        if (uploads.waiting) {
-          context.recordProcessed?.('completed', { reason: 'attachment_received' });
+        const verify = workspaceAccess(owner, { sessionId, sessionKey: key }, () => {
+          const fresh = pairedIdentity(owner.accountId, owner.fromUserId, key);
+          if (fresh.savedAt !== owner.savedAt || fresh.storageKey !== storageKey) throw Error('WeChat owner changed');
+        });
+        if (group && (!uploads.waiting || uploads.batch)) {
+          context.abortSignal?.throwIfAborted();
+          await intake.accept({
+            owner, sessionId, source, uploads, verify,
+            // Core queued delivery and Tencent's receipt can both omit runId.
+            // The SDK serializes these batches by session, including delivery.
+            begin: continued => replies?.begin(routeOwner, sessionId, undefined, continued),
+            attach: (ctx, batch, signal) => inbox.attachUploads(owner, sessionId, ctx, { batch, media: new Map() }, verify, signal),
+          });
+        }
+        if (group || uploads.waiting) {
+          context.recordProcessed?.('completed', { reason: uploads.waiting ? 'attachment_received' : 'wechat_buffered' });
           context.markIdle?.('message_completed');
           return stop();
         }
         if (uploads.batch.length) {
-          const verify = workspaceAccess(owner, { sessionId, sessionKey: key }, () => {
-            context.abortSignal?.throwIfAborted();
-            const fresh = pairedIdentity(owner.accountId, owner.fromUserId, key);
-            if (fresh.savedAt !== owner.savedAt || fresh.storageKey !== owner.storageKey) throw Error('WeChat owner changed');
-          });
           await inbox.attachUploads(owner, sessionId, source, uploads, verify, context.abortSignal);
+          context.abortSignal?.throwIfAborted();
         }
       }
       // Let OpenClaw hand the original turn to Mask for intent and capability selection.
@@ -466,5 +487,5 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     catch { logException(report, 'workbench-message', 'Could not record WeChat reply'); }
   }
 
-  return { reply, restoreWorkspace, resumeWorkspace, memoryOwner, officeTools, prepareImages, rememberResult, deliverOpcMedia, modelOutput, normalizeReplyMedia, sending, sent };
+  return { reply, intake, restoreWorkspace, resumeWorkspace, memoryOwner, officeTools, prepareImages, rememberResult, deliverOpcMedia, modelOutput, normalizeReplyMedia, sending, sent };
 }

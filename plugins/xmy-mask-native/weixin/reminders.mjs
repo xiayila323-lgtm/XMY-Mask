@@ -10,7 +10,7 @@ import { loadSharedWechatBindings, sameWechatBinding } from './shared-identities
 const channel = 'openclaw-weixin';
 const options = cfg => cfg.plugins?.entries?.['xmy-mask-native']?.config;
 
-async function loadDelivery(routingSdkPath) {
+export async function loadDelivery(routingSdkPath) {
   if (routingSdkPath && !isAbsolute(routingSdkPath)) throw new Error('Expected the installed OpenClaw routing SDK');
   const module = routingSdkPath
     ? pathToFileURL(join(dirname(routingSdkPath), 'channel-outbound.js')).href

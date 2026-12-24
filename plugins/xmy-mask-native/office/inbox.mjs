@@ -96,7 +96,7 @@ export function createOfficeInbox(stateDirectory, pluginDir, vision) {
     }
   }
 
-  function remember(owner, sessionId, source) {
+  function remember(owner, sessionId, source, joining = false) {
     // Tencent may omit the original filename and mark direct or quoted images as image/*.
     const media = new Map();
     for (const [i, path] of (Array.isArray(source.MediaPaths) ? source.MediaPaths : []).entries()) {
@@ -130,8 +130,9 @@ export function createOfficeInbox(stateDirectory, pluginDir, vision) {
       keep(owner, sessionId, { name, path: item.path, image, stat, source: '微信上传', pending }, id);
       registered++;
     }
-    if (registered && registered === media.size && pending) return { waiting: true };
-    // Snapshot only the uploads preceding this message, before any async work.
+    const waiting = registered > 0 && registered === media.size && pending;
+    if (waiting && !joining) return { waiting: true };
+    // Claim each upload once, even if its text arrived before the download.
     const batch = [];
     for (const item of files.values()) {
       if ((!item.pending && !item.uploadOrder) || !owns(owner, sessionId, item)) continue;
@@ -139,7 +140,7 @@ export function createOfficeInbox(stateDirectory, pluginDir, vision) {
       item.uploadOrder = item.pending ? batch.length : undefined;
       item.pending = false;
     }
-    return { batch, media };
+    return { batch, media, waiting };
   }
 
   // OpenClaw reads media and untrusted channel context after reply_dispatch.
@@ -154,6 +155,7 @@ export function createOfficeInbox(stateDirectory, pluginDir, vision) {
       sameVersion(item.path, version(item.stat));
     for (const [i, item] of batch.entries()) {
       signal?.throwIfAborted();
+      item.uploadOrder = i + 1;
       const { id, path, name, image } = item;
       const format = formatOf(name);
       const kind = documents.has(format) || native.has(format) ? format : 'file';

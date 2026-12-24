@@ -37,8 +37,12 @@ export function createWorkbenchReplies(workbench, renderWechatText) {
     pending.set(key, row);
   }
   return {
-    begin(owner, sessionId, runId) {
-      keep(turnKey(owner.sessionKey, runId), { owner, sessionId });
+    begin(owner, sessionId, runId, continued = false) {
+      const key = turnKey(owner.sessionKey, runId);
+      const prior = continued && pending.get(key);
+      const carry = prior && prior.sessionId === sessionId && prior.owner.savedAt === owner.savedAt
+        ? replyUsage(prior.reply?.usage) ?? prior.carry : undefined;
+      keep(key, { owner, sessionId, carry });
     },
     capture(sessionKey, sessionId, runId, text, usage) {
       const turn = pending.get(turnKey(sessionKey, runId)) ?? pending.get(sessionKey);
@@ -46,6 +50,14 @@ export function createWorkbenchReplies(workbench, renderWechatText) {
           (turn.reply && turn.reply.id !== runId)) return;
       turn.reply = undefined;
       if (!usage || typeof text !== 'string' || !text.trim() || text.trim() === 'NO_REPLY') return;
+      // A withheld draft has no send receipt of its own. Count its reported
+      // usage once with the eventual reply, even if two hooks see that reply.
+      const current = turn.carry && replyUsage(usage);
+      if (current) usage = {
+        input: current.input_tokens + turn.carry.input_tokens,
+        output: current.output_tokens + turn.carry.output_tokens,
+        total: current.total_tokens + turn.carry.total_tokens,
+      };
       const rendered = Promise.resolve().then(() => renderWechatText(text)).then(value => digest(value)).catch(() => undefined);
       turn.reply = { id: runId, rendered, usage, expires: Date.now() + 120_000 };
     },

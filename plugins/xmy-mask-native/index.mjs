@@ -14,7 +14,7 @@ import { createSharedWechatResolver, sharedWechatManagesAccount } from './weixin
 import { privateReporter, redactDiagnostic, wechatOutputHook } from './weixin/output.mjs';
 import { createOfficialWechatTurn } from './weixin/official-turn.mjs';
 import { loadWechatRole, wechatToolBoundary } from './weixin/managed-turn.mjs';
-import { registerReminders } from './weixin/reminders.mjs';
+import { loadDelivery, registerReminders } from './weixin/reminders.mjs';
 
 const channel = 'openclaw-weixin';
 const require = createRequire(import.meta.url);
@@ -280,6 +280,8 @@ function registerShared(api, config) {
     };
     stock = createOfficialWechatTurn({
       stateDirectory, current, resolve, workbench,
+      runtime: api.runtime.channel,
+      send: async options => (await loadDelivery(config.routingSdkPath))(options),
       pluginDir: api.config.plugins?.load?.paths?.find(p => isAbsolute(p) && basename(p) === 'xmy-mask-native'),
       session: api.runtime.agent.session,
       vision: {
@@ -313,6 +315,7 @@ function registerShared(api, config) {
       };
     });
     api.on('reply_dispatch', stock.reply, { eligibleDispatchKinds: ['agent'] });
+    if (stock.intake) api.on('run_stopped', stock.intake.stopped);
     api.on('session_start', stock.resumeWorkspace);
     if (workbench) api.on('llm_output', stock.modelOutput);
     api.on('reply_payload_sending', stock.normalizeReplyMedia);

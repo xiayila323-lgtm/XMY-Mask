@@ -15,7 +15,7 @@ const channel = 'openclaw-weixin';
 const key = (account, sender) => ['agent', 'mask', channel, account, 'direct', sender].join(':');
 
 function fixture(renderWechatText, {
-  opc, report, workbench, vision, resolve = () => undefined, state = mkdtempSync(join(tmpdir(), 'mask-native-chat-')),
+  opc, report, workbench, vision, runtime, send, resolve = () => undefined, state = mkdtempSync(join(tmpdir(), 'mask-native-chat-')),
 } = {}) {
   const publicWorkspace = join(state, 'public');
   mkdirSync(publicWorkspace);
@@ -48,7 +48,7 @@ function fixture(renderWechatText, {
   };
   const hooks=createOfficialWechatTurn({stateDirectory:state,current:()=>cfg,session,
     route:({accountId,peer})=>({agentId:'mask',sessionKey:key(accountId,peer.id)}),
-    resolve, report, renderWechatText, opc, workbench, vision});
+    resolve, report, renderWechatText, opc, workbench, vision, runtime, send});
   const incoming=(id,overrides={},runId,observe)=>{
     const sender='peer-'+id;
     const ctx={AccountId:id,From:sender,To:sender,OriginatingTo:sender,OriginatingChannel:channel,
@@ -846,6 +846,226 @@ test('office lists its own drafts alongside verified WeChat uploads and paginate
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
 const detectMime = async ({ buffer }) => buffer.subarray(0, png.length).equals(png) ? 'image/png' : undefined;
+
+// Tencent awaits each ingress. Advance the SDK's quiet window explicitly so
+// tests can place another message on either side of a model submission.
+function buffered(t, { generate = async () => ({ text: '处理完了' }), delivery = 'sent' } = {}) {
+  const runs = [], sent = [], input = [], output = [], reports = [], waiting = new Map();
+  let debouncer;
+  const runtime = {
+    debounce: { createInboundDebouncer(options) {
+      debouncer = {
+        enqueue(item) {
+          const k = options.buildKey(item);
+          const rows = waiting.get(k) ?? [];
+          if (rows.length && !options.canAppend(item, rows)) throw Error('Different session');
+          rows.push(item);
+          waiting.set(k, rows);
+        },
+        cancelKey(k) { waiting.delete(k); },
+        detach(k) {
+          const rows = waiting.get(k);
+          waiting.delete(k);
+          return async () => {
+            if (!rows) return;
+            const { completion } = options.onFlush(rows, ({ dispatch }) => ({ completion: dispatch() }));
+            await completion.catch(options.onError);
+          };
+        },
+      };
+      return debouncer;
+    } },
+    reply: { async dispatchReplyWithBufferedBlockDispatcher({ ctx, dispatcherOptions, replyOptions }) {
+      const { runId } = replyOptions;
+      if (await f.incoming(ctx.AccountId, ctx, runId)) throw Error('Unexpected batch rejection');
+      runs.push(ctx);
+      const payload = await generate(ctx, runs.length);
+      f.hooks.modelOutput({
+        runId, sessionId: f.saved.get(ctx.SessionKey).sessionId, assistantTexts: [payload.text],
+        usage: { input: 36, cacheRead: 4, output: 10 },
+      }, { channel, sessionKey: ctx.SessionKey });
+      const info = { kind: 'final' };
+      const prepared = await dispatcherOptions.beforeDeliver(payload, info);
+      if (!prepared) return;
+      f.hooks.normalizeReplyMedia({ channel, runId, kind: info.kind, sessionKey: ctx.SessionKey,
+        payload, usageState: { usage: { input: 40, output: 10 } } }, {});
+      await dispatcherOptions.deliver(prepared, info);
+    } },
+  };
+  const f = fixture(undefined, {
+    runtime, vision: { detectMime }, report: row => reports.push(row),
+    workbench: { userMessage(_owner, row) { input.push(row); }, assistantMessage(_owner, row) { output.push(row); } },
+    async send({ accountId, to, session, payloads: [payload] }) {
+      const context = { channelId: channel, accountId, conversationId: to };
+      const event = { to, content: payload.text };
+      const core = await f.hooks.sending(event, { ...context, sessionKey: session.key });
+      const provider = await f.hooks.sending(event, context);
+      if (core?.cancel || provider?.cancel) throw Error('Not authorized');
+      sent.push({ accountId, to, payload });
+      f.hooks.sent({ ...event, success: delivery === 'sent' }, context);
+      return { status: delivery };
+    },
+  });
+  t.after(() => rmSync(f.state, { recursive: true, force: true }));
+  let n = 0;
+  function receive(Body, id = 'one', extra = {}) {
+    return f.incoming(id, { MessageSid: 'in-' + ++n, Body, ...extra });
+  }
+  async function upload(name, id = 'one') {
+    const dir = nativeStagingRoot(f.state, id);
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, name);
+    const image = name.endsWith('.png');
+    writeFileSync(path, image ? png : '本周报价');
+    assert.equal((await receive(image ? '[图片]' : '[文件]', id, {
+      MediaPath: path, MediaType: image ? 'image/*' : 'text/plain',
+    })).handled, true);
+    return path;
+  }
+  const detach = (id = 'one') => debouncer.detach(key(id, 'peer-' + id));
+  return { ...f, runs, sent, input, output, reports, receive, upload, detach, flush: id => detach(id)() };
+}
+
+test('serial WeChat input joins text first, multiple images, a document and corrections before one model call', async t => {
+  const f = buffered(t);
+  assert.equal((await f.receive('对比一下')).handled, true);
+  const first = await f.upload('one.png');
+  await f.upload('brief.txt');
+  await f.receive('两大一小');
+  const second = await f.upload('two.png');
+  await f.receive('预算一万五');
+  assert.equal(f.runs.length, 0);
+  await f.flush();
+  assert.deepEqual(f.reports, []);
+  assert.equal(f.runs.length, 1);
+  const [ctx] = f.runs;
+  assert.equal(ctx.Body, '对比一下\n两大一小\n预算一万五');
+  assert.equal(ctx.SuppressMessageReceivedHooks, true);
+  assert.deepEqual(ctx.media.map(x => x.path), [first, second]);
+  assert.match(ctx.ChannelPromptContext.join(''), /本周报价/u);
+  assert.deepEqual(f.input.map(row => row.content), ['对比一下', undefined, undefined, '两大一小', undefined, '预算一万五']);
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.output.length, 1);
+  assert.equal(f.output[0].content, '处理完了');
+  assert.deepEqual(f.output[0].usage, { input: 40, output: 10 });
+  await f.receive('你好');
+  await f.flush();
+  assert.equal(f.runs[1].media, undefined);
+  assert.equal(f.runs[1].ChannelPromptContext, undefined);
+});
+
+test('upload during generation withholds the private draft and uses the late original without another user prompt', async t => {
+  const started = Promise.withResolvers(), done = Promise.withResolvers();
+  const f = buffered(t, { generate: async (_, count) => {
+    if (count === 1) { started.resolve(); await done.promise; return { text: '还没收到图片' }; }
+    return { text: '结合图片的结果' };
+  } });
+  await f.receive('帮我看看');
+  const running = f.flush();
+  await started.promise;
+  const picture = await f.upload('late.png');
+  done.resolve();
+  await running;
+  assert.equal(f.sent.length, 0);
+  await f.flush();
+  assert.deepEqual(f.reports, []);
+  assert.equal(f.runs[1].media[0].path, picture);
+  assert.equal(f.runs[1].Body, '帮我看看');
+  assert.match(f.runs[1].ChannelPromptContext.join(''), /上一轮/u);
+  assert.deepEqual(f.sent.map(x => x.payload.text), ['结合图片的结果']);
+  assert.equal(f.output.length, 1);
+  assert.deepEqual(f.output[0].usage, { input: 80, output: 20, total: 100 });
+  assert.equal(f.input.length, 2);
+});
+
+test('successive in-flight amendments preserve the initial request and only deliver the last result', async t => {
+  const f = buffered(t, { generate: async (_, count) => {
+    if (count === 1) await f.receive('只选亲子团');
+    if (count === 2) await f.upload('budget.png');
+    return { text: '结果' + count };
+  } });
+  await f.receive('比较这几条路线');
+  await f.flush();
+  await f.flush();
+  await f.flush();
+  assert.deepEqual(f.reports, []);
+  assert.equal(f.runs[1].ReplyToBody, '比较这几条路线');
+  assert.equal(f.runs[2].Body, '比较这几条路线\n只选亲子团');
+  assert.equal(f.runs[2].media.length, 1);
+  assert.deepEqual(f.sent.map(x => x.payload.text), ['结果3']);
+  assert.equal(f.output.length, 1);
+  assert.deepEqual(f.output[0].usage, { input: 120, output: 30, total: 150 });
+});
+
+test('multiple closed windows behind a slow run share one correction with every original', async t => {
+  const started = Promise.withResolvers(), done = Promise.withResolvers();
+  const f = buffered(t, { generate: async (_, count) => {
+    if (count === 1) { started.resolve(); await done.promise; }
+    return { text: '结果' + count };
+  } });
+  const first = await f.upload('a.png');
+  await f.receive('分析报价');
+  const running = f.flush();
+  await started.promise;
+  const second = await f.upload('b.png');
+  const images = f.detach();
+  await f.upload('details.txt');
+  const files = f.detach();
+  await f.receive('一万五以内');
+  done.resolve();
+  await running;
+  await images();
+  await files();
+  await f.flush();
+  assert.deepEqual(f.reports, []);
+  assert.equal(f.runs.length, 2);
+  const next = f.runs[1];
+  assert.equal(next.Body, '一万五以内');
+  assert.equal(next.ReplyToBody, '分析报价');
+  assert.deepEqual(next.media.map(i => i.path), [first, second]);
+  assert.match(next.ChannelPromptContext.join(''), /本周报价/u);
+  assert.deepEqual(f.sent.map(x => x.payload.text), ['结果2']);
+  assert.equal(f.input.length, 5);
+});
+
+test('silent uploads, stops and different WeChat accounts never borrow another turn', async t => {
+  const f = buffered(t);
+  await f.receive('这份怎么改');
+  const picture = await f.upload('private.png', 'two');
+  await f.flush('two');
+  assert.equal(f.runs.length, 0);
+  await f.receive('给点建议', 'two');
+  await f.flush();
+  await f.flush('two');
+  assert.equal(f.runs[0].media, undefined);
+  assert.equal(f.runs[1].media[0].path, picture);
+  assert.deepEqual(f.sent.map(x => x.to), ['peer-one', 'peer-two']);
+  await f.receive('取消测试');
+  f.hooks.intake.stopped({ sessions: [{ agentId: 'mask', sessionKey: key('one', 'peer-one') }] });
+  await f.flush();
+  assert.equal(f.runs.length, 2);
+  assert.equal(await f.receive('/status'), undefined);
+  assert.equal(await f.receive('引用', 'one', { ReplyToIsQuote: true }), undefined);
+  assert.equal(await f.receive('语音', 'one', { Transcript: '语音' }), undefined);
+  assert.deepEqual(f.reports, []);
+});
+
+test('pending turns recheck identity and workspace and never replay a failed provider send', async t => {
+  const f = buffered(t, { delivery: 'failed' });
+  await f.receive('旧会话');
+  f.saved.get(key('one', 'peer-one')).sessionId = 'replacement';
+  await f.flush();
+  await f.receive('旧绑定', 'two');
+  f.json('accounts/two.json', { userId: 'peer-two', token: 'placeholder-two', savedAt: '2026-12-02T10:00:00Z' });
+  await f.flush('two');
+  assert.equal(f.runs.length, 0);
+  assert.equal(f.reports.length, 2);
+  await f.receive('新会话');
+  await f.flush();
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.output.length, 0);
+  assert.deepEqual(f.reports.slice(2).map(row => row.source), ['official-sent', 'wechat-intake']);
+});
 
 test('standalone uploads wait silently in send order for the next instruction, isolated per WeChat', async t => {
   const messages = [];
