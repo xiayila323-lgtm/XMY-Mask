@@ -84,6 +84,8 @@ test('the WeChat role selects native skills without narrowing the OpenClaw catal
   assert.ok(template.skills.load.extraDirs.some(dir => dir.endsWith('/public/skills')));
   writeFileSync(join(root, 'AGENTS.md'), readFileSync(new URL('../configs/mask-wechat-role.md', import.meta.url)));
   const [role] = await load('one');
+  assert.match(role.content, /明确交办才行动.*不要求特定口令/u);
+  assert.match(role.content, /闲聊时不招揽任务.*已经约好的提醒和交办事项照常兑现/u);
   assert.match(role.content, /主动选择.*OpenClaw.*无需主理人点名/u);
   assert.match(role.content, /xmy_mask_office_read.*question/u);
 });

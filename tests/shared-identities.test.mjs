@@ -398,6 +398,9 @@ test('Mask reviews OPC results before submitting selected originals to the verif
     assert.doesNotMatch(data.appendSystemContext + catalog.description, /90\s*天/u);
     assert.match(data.appendSystemContext, /xmy_mask_capabilities/u);
     assert.match(data.appendSystemContext, /xmy_mask_dispatch/u);
+    assert.match(data.appendSystemContext, /只有确需专业服务时才澄清需求/u);
+    assert.match(data.appendSystemContext.split('\n').at(-1), /提问或交办.*闲聊不揽活/u);
+    assert.doesNotMatch(data.appendSystemContext, /先结合上文弄清本轮要解决什么/u);
     assert.match(data.appendSystemContext, /先问.*等.*补充/u);
     assert.match(data.appendSystemContext, /周边.*自己/u);
     assert.match(data.appendSystemContext, /sourceText/u);
