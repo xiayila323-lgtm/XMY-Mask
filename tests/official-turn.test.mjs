@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import JSZip from 'jszip';
 import { runOffice } from '../plugins/xmy-mask-native/office/tool.mjs';
 import { createOfficialWechatTurn } from '../plugins/xmy-mask-native/weixin/official-turn.mjs';
+import { createWechatTyping } from '../plugins/xmy-mask-native/weixin/typing.mjs';
 import { openWorkbench } from '../plugins/xmy-mask-native/weixin/workbench.mjs';
 import { createPersonalTools, nativeStagingRoot } from '../plugins/xmy-mask-native/personal-data.mjs';
 
@@ -873,7 +874,7 @@ const detectMime = async ({ buffer }) => buffer.subarray(0, png.length).equals(p
 // Tencent awaits each ingress. Advance the SDK's quiet window explicitly so
 // tests can place another message on either side of a model submission.
 function buffered(t, { generate = async () => ({ text: '处理完了' }), delivery = 'sent' } = {}) {
-  const runs = [], sent = [], input = [], output = [], reports = [], waiting = new Map();
+  const runs = [], sent = [], input = [], output = [], reports = [], outcomes = [], waiting = new Map();
   let debouncer;
   const runtime = {
     debounce: { createInboundDebouncer(options) {
@@ -900,9 +901,15 @@ function buffered(t, { generate = async () => ({ text: '处理完了' }), delive
     } },
     reply: { async dispatchReplyWithBufferedBlockDispatcher({ ctx, dispatcherOptions, replyOptions }) {
       const { runId } = replyOptions;
+      assert.equal(replyOptions.disableBlockStreaming, true);
+      assert.equal(replyOptions.suppressToolProgressMessages, true);
       if (await f.incoming(ctx.AccountId, ctx, runId)) throw Error('Unexpected batch rejection');
       runs.push(ctx);
-      const payload = await generate(ctx, runs.length);
+      const payload = await generate(ctx, runs.length, async (kind, notice) => {
+        const info = { kind };
+        const prepared = await dispatcherOptions.beforeDeliver(notice, info);
+        outcomes.push(await dispatcherOptions.deliver(prepared, info));
+      });
       f.hooks.modelOutput({
         runId, sessionId: f.saved.get(ctx.SessionKey).sessionId, assistantTexts: [payload.text],
         usage: { input: 36, cacheRead: 4, output: 10 },
@@ -912,7 +919,7 @@ function buffered(t, { generate = async () => ({ text: '处理完了' }), delive
       if (!prepared) return;
       f.hooks.normalizeReplyMedia({ channel, runId, kind: info.kind, sessionKey: ctx.SessionKey,
         payload, usageState: { usage: { input: 40, output: 10 } } }, {});
-      await dispatcherOptions.deliver(prepared, info);
+      outcomes.push(await dispatcherOptions.deliver(prepared, info));
     } },
   };
   const f = fixture(undefined, {
@@ -946,7 +953,7 @@ function buffered(t, { generate = async () => ({ text: '处理完了' }), delive
     return path;
   }
   const detach = (id = 'one') => debouncer.detach(key(id, 'peer-' + id));
-  return { ...f, runs, sent, input, output, reports, receive, upload, detach, flush: id => detach(id)() };
+  return { ...f, runs, sent, input, output, reports, outcomes, receive, upload, detach, flush: id => detach(id)() };
 }
 
 test('serial WeChat input joins text first, multiple images, a document and corrections before one model call', async t => {
@@ -1012,7 +1019,7 @@ test('successive in-flight amendments preserve the initial request and only deli
   await f.flush();
   await f.flush();
   assert.deepEqual(f.reports, []);
-  assert.equal(f.runs[1].ReplyToBody, '比较这几条路线');
+  assert.equal(f.runs[1].Body, '比较这几条路线\n只选亲子团');
   assert.equal(f.runs[2].Body, '比较这几条路线\n只选亲子团');
   assert.equal(f.runs[2].media.length, 1);
   assert.deepEqual(f.sent.map(x => x.payload.text), ['结果3']);
@@ -1043,8 +1050,8 @@ test('multiple closed windows behind a slow run share one correction with every 
   assert.deepEqual(f.reports, []);
   assert.equal(f.runs.length, 2);
   const next = f.runs[1];
-  assert.equal(next.Body, '一万五以内');
-  assert.equal(next.ReplyToBody, '分析报价');
+  assert.equal(next.Body, '分析报价\n一万五以内');
+  assert.equal(next.ReplyToBody, undefined);
   assert.deepEqual(next.media.map(i => i.path), [first, second]);
   assert.match(next.ChannelPromptContext.join(''), /本周报价/u);
   assert.deepEqual(f.sent.map(x => x.payload.text), ['结果2']);
@@ -1071,6 +1078,112 @@ test('silent uploads, stops and different WeChat accounts never borrow another t
   assert.equal(await f.receive('引用', 'one', { ReplyToIsQuote: true }), undefined);
   assert.equal(await f.receive('语音', 'one', { Transcript: '语音' }), undefined);
   assert.deepEqual(f.reports, []);
+});
+
+test('two files and late nudges report channel suppression, never cancellation or a visible draft', async t => {
+  const f = buffered(t, { generate: async (ctx, n) => {
+    if (n === 1) await f.receive('开始处理');
+    if (n === 2) await f.receive('人呢');
+    return { text: n === 3 ? '两份内容总结' : '尚未发送的草稿' };
+  } });
+  await f.upload('first.txt');
+  await f.upload('second.txt');
+  await f.receive('用大白话解释两个文件');
+  for (let i = 0; i < 3; i++) await f.flush();
+  const suppressed = { visibleReplySent: false, suppression: { reason: 'channel_transform' } };
+  assert.deepEqual(f.outcomes, [suppressed, suppressed, undefined]);
+  assert.equal(f.runs[2].Body, '用大白话解释两个文件\n开始处理\n人呢');
+  assert.equal(f.runs[2].ChannelPromptContext.join('').match(/本周报价/gu).length, 2);
+  assert.deepEqual(f.sent.map(r => r.payload.text), ['两份内容总结']);
+  assert.deepEqual(f.output.map(r => r.content), ['两份内容总结']);
+  assert.deepEqual(f.output[0].usage, { input: 120, output: 30, total: 150 });
+  assert.deepEqual(f.reports, []);
+});
+
+test('progress and queue notices never appear or consume the request before the final answer', async t => {
+  const f = buffered(t, { generate: async (_, n, emit) => {
+    await emit('block', { text: '正在整理' });
+    await emit('tool', { text: '已读取' });
+    await emit('final', { text: 'Your followup has started.', isStatusNotice: true });
+    await emit('final', { text: '分析中', isReasoning: true });
+    await emit('final', { text: '进度', isCommentary: true });
+    if (n === 1) {
+      await f.receive('用大白话');
+      await emit('final', { text: 'No answer was returned. Ask again if you still need one.',
+        isStatusNotice: true, isError: true });
+    }
+    return { text: n === 1 ? '草稿' : '最终总结' };
+  } });
+  await f.receive('总结两份文件');
+  await f.flush();
+  await f.flush();
+  assert.equal(f.runs[1].Body, '总结两份文件\n用大白话');
+  assert.deepEqual(f.sent.map(r => r.payload.text), ['最终总结']);
+  assert.deepEqual(f.output.map(r => r.content), ['最终总结']);
+  assert.equal(f.outcomes.filter(r => r?.suppression?.reason === 'channel_transform').length, 12);
+  assert.deepEqual(f.reports, []);
+});
+
+test('an actionable error is not a withdrawn draft and does not replay an earlier request', async t => {
+  const f = buffered(t, { generate: async (_, n) => {
+    if (n === 1) {
+      await f.receive('核对状态');
+      return { text: '提交状态不确定，请核对。', isError: true };
+    }
+    return { text: '核对结果' };
+  } });
+  await f.receive('提交文件');
+  await f.flush();
+  await f.flush();
+  assert.deepEqual(f.sent.map(r => r.payload.text), ['提交状态不确定，请核对。', '核对结果']);
+  assert.equal(f.runs[1].Body, '核对状态');
+});
+
+test('typing uses a verified peer, ignores late tickets and stops on a changed grant', async t => {
+  const f = fixture();
+  t.after(() => rmSync(f.state, { recursive: true, force: true }));
+  const calls = [], failed = [], callbacks = [];
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const owner = id => ({ accountId: id, fromUserId: 'peer-' + id, savedAt: '2026-12-01T09:00:00.000Z' });
+  const late = Promise.withResolvers();
+  const typing = createWechatTyping({ stockPackage: 'fixture', stateDirectory: f.state, report: e => failed.push(e),
+    load: async () => ({
+      assertActive() {}, status: { TYPING: 1, CANCEL: 2 },
+      resolveAccount: (_, accountId) => ({ accountId, token: 'placeholder-' + accountId, enabled: true }),
+      getConfig: ({ ilinkUserId, contextToken }) => {
+        assert.equal(contextToken, 'context-placeholder-' + ilinkUserId.slice(5));
+        return ilinkUserId === 'peer-one' ? { ret: 0, typing_ticket: 'ticket-one' } : late.promise;
+      },
+      sendTyping: ({ body }) => calls.push([body.ilink_user_id, body.typing_ticket, body.status]),
+      createTypingCallbacks(opts) {
+        callbacks.push(opts);
+        return { onReplyStart: async () => opts.start(), onCleanup: () => {
+          try { opts.stop(); } catch (e) { opts.onStopError(e); }
+        } };
+      },
+    }) });
+  const verify = async () => ({ cfg: f.cfg });
+  const first = typing(owner('one'), verify);
+  const other = typing(owner('two'), verify);
+  await tick();
+  assert.equal(callbacks[0].keepaliveIntervalMs, 5000);
+  other.stop();
+  late.resolve({ ret: 0, typing_ticket: 'ticket-two' });
+  await tick();
+  first.resume();
+  first.stop();
+  first.stop();
+  first.resume();
+  assert.deepEqual(calls, [1, 1, 2].map(status => ['peer-one', 'ticket-one', status]));
+  assert.deepEqual(failed, []);
+  const next = typing(owner('one'), verify);
+  await tick();
+  f.json('accounts/one.json', { userId: 'peer-one', token: 'new-grant', savedAt: '2026-12-02T10:00:00Z' });
+  assert.throws(() => callbacks[1].start(), /grant changed/);
+  next.stop();
+  assert.equal(calls.length, 4);
+  assert.equal(failed[0].source, 'wechat-typing');
+  assert.doesNotMatch(JSON.stringify(failed), /placeholder|ticket-one|peer-one/u);
 });
 
 test('pending turns recheck identity and workspace and never replay a failed provider send', async t => {

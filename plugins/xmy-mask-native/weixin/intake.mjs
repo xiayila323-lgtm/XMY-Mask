@@ -8,7 +8,7 @@ const scope = (o, id) => JSON.stringify([o.sessionKey, id, o.accountId, o.fromUs
 // Tencent waits for dispatch to settle before polling again. Never keep its
 // dispatcher, adoption handle or abort signal past that point. The SDK owns
 // the quiet window and serializes fresh dispatches for the same conversation.
-export function createWechatIntake({ runtime, send, report }) {
+export function createWechatIntake({ runtime, send, report, startTyping }) {
   if (!runtime?.debounce?.createInboundDebouncer || !runtime.reply?.dispatchReplyWithBufferedBlockDispatcher || !send) return;
   const open = new Map();
   const admitted = new Map();
@@ -28,7 +28,9 @@ export function createWechatIntake({ runtime, send, report }) {
     for (const { agentId, sessionKey } of sessions ?? []) {
       if (agentId !== 'mask' || !open.has(sessionKey)) continue;
       queue.cancelKey(sessionKey);
-      open.get(sessionKey).controller.abort();
+      const lane = open.get(sessionKey);
+      lane.controller.abort();
+      lane.typing?.stop();
       open.delete(sessionKey);
     }
   }
@@ -48,6 +50,7 @@ export function createWechatIntake({ runtime, send, report }) {
     const key = owner.sessionKey;
     let lane = open.get(key);
     if (!joining(owner, sessionId)) {
+      lane?.typing?.stop();
       if (uploads.waiting) return;
       lane = { scope: scope(owner, sessionId), queued: 0, controller: new AbortController() };
       open.set(key, lane);
@@ -74,52 +77,66 @@ export function createWechatIntake({ runtime, send, report }) {
     const sid = prefix + randomUUID();
     const runId = randomUUID();
     const finish = () => {
-      if (!lane.queued && open.get(key) === lane) open.delete(key);
+      if (lane.queued && open.get(key) === lane) return;
+      lane.typing?.stop();
+      lane.typing = undefined;
+      if (open.get(key) === lane) open.delete(key);
     };
     let visible = false, dispatched = false;
-    const superseded = (payload, info) => !visible && lane.queued && info.kind === 'final' &&
-      payload.text && !payload.isError && !payload.mediaUrl && !payload.mediaUrls?.length;
     try {
       signal.throwIfAborted();
-      const text = items.filter(i => !i.uploads.waiting).map(i => i.source.agentText ?? i.source.Body).join('\n');
+      const text = [lane.previous?.text, ...items.filter(i => !i.uploads.waiting)
+        .map(i => i.source.agentText ?? i.source.Body)].filter(Boolean).join('\n');
       const source = items.at(-1).source;
       const ctx = {
         Provider: channel, OriginatingChannel: channel, ChatType: 'direct',
         AccountId: accountId, From: to, To: to, OriginatingTo: to, SessionKey: key,
         Timestamp: source.Timestamp, MessageSid: sid, MessageSidFull: source.MessageSidFull,
         // Real messages already passed through the provider's inbound hooks.
-        Body: text || lane.previous?.text || source.Body,
+        Body: text || source.Body,
         CommandInterpretationSuppressed: true, SuppressMessageReceivedHooks: true,
       };
       if (lane.previous) {
-        if (text) {
-          ctx.ReplyToBody = lane.previous.text;
-          ctx.ReplyToIsQuote = true;
-        }
-        ctx.ChannelPromptContext = ['上一轮回复尚未发出，主理人又有补充。结合前面的需求、已有结果和本次补充一次答完。不要重复派单或重发已交付的文件。'];
+        ctx.ChannelPromptContext = ['上一轮草稿未发送。正文已按顺序合并原需求和补充，以最新修正为准，结合已有结果直接答完。不要告知处理过程、重复派单或重发已交付的文件。'];
       }
       const batch = [...(lane.previous?.batch ?? []), ...items.flatMap(i => i.uploads.batch)];
+      // Tencent can clear the indicator when a supplement arrives.
+      if (lane.typing) lane.typing.resume();
+      else lane.typing = startTyping?.(owner, verify);
       if (batch.length) await attach(ctx, batch, signal);
       const { cfg } = await verify();
       signal.throwIfAborted();
       begin?.(Boolean(lane.previous));
-      lane.previous = { text: [lane.previous?.text, text].filter(Boolean).join('\n'), batch };
+      lane.previous = { text, batch };
       admitted.set(sid, lane.scope);
       dispatched = true;
       await runtime.reply.dispatchReplyWithBufferedBlockDispatcher({
-        ctx, cfg, replyOptions: { runId, abortSignal: signal, disableBlockStreaming: true },
+        ctx, cfg, replyOptions: {
+          runId, abortSignal: signal, disableBlockStreaming: true, suppressToolProgressMessages: true,
+        },
         dispatcherOptions: {
-          async beforeDeliver(payload, info) {
+          async beforeDeliver(payload) {
             await verify();
             signal.throwIfAborted();
-            // Only withhold a still-private text draft. Never replay a tool
-            // invocation, a dispatched file or a failed/ambiguous send.
-            return superseded(payload, info) ? null : payload;
+            return payload;
           },
           async deliver(payload, info) {
             const live = await verify();
             signal.throwIfAborted();
-            if (superseded(payload, info)) return;
+            // A cancelled final makes OpenClaw send its missing-reply notice.
+            // Report intentional channel suppression without claiming delivery.
+            const plain = payload.text && !payload.mediaUrl && !payload.mediaUrls?.length &&
+              !payload.attachments?.length && !payload.channelData && !payload.interactive &&
+              !payload.presentation && !payload.location;
+            const superseded = !visible && lane.queued > 0;
+            // A genuinely empty turn can also emit the host fallback. Keep
+            // real errors and warnings about possible tool side effects.
+            const missing = payload.isStatusNotice && superseded &&
+              payload.text === 'No answer was returned. Ask again if you still need one.';
+            if (plain && (payload.isError ? missing : info.kind !== 'final' || payload.isStatusNotice ||
+                payload.isCommentary || payload.isReasoning || superseded)) {
+              return { visibleReplySent: false, suppression: { reason: 'channel_transform' } };
+            }
             visible = true;
             lane.previous = undefined;
             finish();

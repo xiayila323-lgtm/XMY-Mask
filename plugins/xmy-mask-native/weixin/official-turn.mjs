@@ -11,6 +11,7 @@ import { createOfficialWechatOutput, readNativeProof, retiredAccount } from './o
 import { guardText, logException, ownedAttachment, redactDiagnostic } from './output.mjs';
 import { createWorkbenchReplies, recordWechatInput } from './workbench.mjs';
 import { createWechatIntake } from './intake.mjs';
+import { createWechatTyping } from './typing.mjs';
 
 const channel = 'openclaw-weixin';
 const prefix = 'agent:mask:' + channel + ':';
@@ -59,12 +60,13 @@ function hasWorkspace(entry, workspace) {
     workspaceModes.has(entry.permissionMode);
 }
 
-export function createOfficialWechatTurn({ stateDirectory, current, resolve, session, route, report, opc, workbench, pluginDir, vision, runtime, send, renderWechatText = text => text }) {
+export function createOfficialWechatTurn({ stateDirectory, current, resolve, session, route, report, opc, workbench, pluginDir, vision, runtime, send, stockPackage, renderWechatText = text => text }) {
   const reminders = createOfficialWechatOutput({ stateDirectory, current, resolve, activeTurn: () => undefined, report });
   const approvedReplies = new Map();
   const replies = workbench?.assistantMessage && createWorkbenchReplies(workbench, renderWechatText);
   const inbox = createOfficeInbox(stateDirectory, pluginDir, vision);
-  const intake = createWechatIntake({ runtime, send, report });
+  const intake = createWechatIntake({ runtime, send, report,
+    startTyping: createWechatTyping({ stockPackage, stateDirectory, report }) });
 
   const routeFor = (config, accountId, fromUserId) =>
     route({ cfg: config, channel, accountId, peer: { kind: 'direct', id: fromUserId } });

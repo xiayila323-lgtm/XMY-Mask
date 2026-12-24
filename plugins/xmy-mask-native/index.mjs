@@ -282,7 +282,7 @@ function registerShared(api, config) {
       return filter.feed(text) + filter.flush();
     };
     stock = createOfficialWechatTurn({
-      stateDirectory, current, resolve, workbench,
+      stateDirectory, current, resolve, workbench, stockPackage,
       runtime: api.runtime.channel,
       send: async options => (await loadDelivery(config.routingSdkPath))(options),
       pluginDir: api.config.plugins?.load?.paths?.find(p => isAbsolute(p) && basename(p) === 'xmy-mask-native'),

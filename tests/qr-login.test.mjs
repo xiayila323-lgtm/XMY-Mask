@@ -50,7 +50,8 @@ test('preparation loads once, starts no login and serves only one click', { time
   const logins = createQrLogins(paths);
   logins.prepare();
   logins.prepare();
-  while (!existsSync(trace)) await sleep(10);
+  // The worker creates the file before its first append becomes visible.
+  while (!existsSync(trace) || !readFileSync(trace).length) await sleep(10, undefined, { signal: t.signal });
   const aborted = AbortSignal.abort();
   await assert.rejects(logins.start({ signal: aborted }), { name: 'AbortError' });
   assert.equal(readFileSync(trace, 'utf8'), 'I');
