@@ -66,6 +66,8 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
   const replies = workbench?.assistantMessage && createWorkbenchReplies(workbench, renderWechatText);
   const inbox = createOfficeInbox(stateDirectory, pluginDir, vision);
   const intake = createWechatIntake({ runtime, send, report,
+    prepareResult: ({ owner, sessionId, ...options }) =>
+      opc.material(options, data => inbox.rememberResult(owner, sessionId, data)),
     startTyping: createWechatTyping({ stockPackage, stateDirectory, report }) });
 
   const routeFor = (config, accountId, fromUserId) =>
@@ -139,9 +141,14 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
       stageOpc(item, access, () => { signal?.throwIfAborted(); assertCurrent(); }, signal))];
   }
 
-  function prepareImages(ids, owner, context, assertCurrent, signal) {
-    const access = workspaceAccess(owner, context, assertCurrent);
-    const stage = item => stageOpc(item, access, () => { signal?.throwIfAborted(); assertCurrent(); }, signal);
+  function prepareImages(ids, owner, context, assertCurrent, signal, taskAccess) {
+    const access = taskAccess ?? workspaceAccess(owner, context, assertCurrent);
+    const stage = item => stageOpc(item, access, () => {
+      signal?.throwIfAborted();
+      if (!taskAccess) return assertCurrent();
+      const fresh = pairedIdentity(owner.accountId, owner.fromUserId, owner.sessionKey);
+      if (fresh.savedAt !== owner.savedAt || fresh.storageKey !== owner.storageKey) throw Error('WeChat grant changed');
+    }, signal);
     return inbox.prepareImages(owner, access, stage, ids, signal);
   }
 

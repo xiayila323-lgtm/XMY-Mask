@@ -176,7 +176,7 @@ test('the shared plugin preserves other agents and the separate legacy Mask bind
   assert.equal(factory.create({ ...context, messageChannel: 'webchat' }), null);
 });
 
-test('Mask reviews OPC results before submitting selected originals to the verified WeChat recipient', async t => {
+function setupOfficialOpc(t, { channel, stream } = {}) {
   const { cfg, stateDirectory } = setup(t, { managedAccountIds: [a.accountId, b.accountId] });
   const routingSdkPath = join(stateDirectory, 'routing.cjs');
   writeFileSync(routingSdkPath, [
@@ -251,6 +251,7 @@ test('Mask reviews OPC results before submitting selected originals to the verif
     assert.equal(init.method, 'POST');
     const body = JSON.parse(init.body);
     calls.push(body);
+    if (stream) return stream(body, sources);
     if (body.message === refined) {
       const pending = 'event: workflow_pending_input\ndata: ' + JSON.stringify({ question }) + '\n\n';
       return new Response(pending + 'event: done\ndata: {"ok":true}\n\n', { headers: { 'content-type': 'text/event-stream' } });
@@ -307,7 +308,7 @@ test('Mask reviews OPC results before submitting selected originals to the verif
           return Object.assign(entry, await prepare(entry, { existingEntry: entry }));
         },
       } },
-      channel: { media: {
+      channel: { ...channel, media: {
         async readRemoteMediaBuffer({ url }) {
           downloads.push(url);
           if (url.includes('/plan?')) {
@@ -335,21 +336,34 @@ test('Mask reviews OPC results before submitting selected originals to the verif
       delivery.push(payload);
     } },
   };
-  // The native hook prepares the owner workspace. The model decides whether to call a tool.
-  assert.equal(hooks.get('agent:bootstrap').options.name, 'xmy-mask-wechat-public-role');
-  const query = '我想要陕西的旅游海报产品';
+  const admit = ctx => hooks.get('reply_dispatch').handler({ ctx, sendPolicy: 'allow' }, {
+    cfg, dispatcher: { getQueuedCounts: () => ({ final: 0 }) },
+  });
   async function incoming(Body, media) {
     const ctx = {
       AccountId: b.accountId, From: b.fromUserId, To: b.fromUserId, OriginatingTo: b.fromUserId,
       OriginatingChannel: channelId, Provider: channelId, ChatType: 'direct', SessionKey: key(b), Body, ...media,
     };
-    const turn = await hooks.get('reply_dispatch').handler({ ctx, sendPolicy: 'allow' }, {
-      cfg, dispatcher: { getQueuedCounts: () => ({ final: 0 }) },
-    });
-    if (['[图片]', '[文件]'].includes(Body) && media) assert.equal(turn?.handled, true);
+    const turn = await admit(ctx);
+    if (channel?.debounce || (['[图片]', '[文件]'].includes(Body) && media)) assert.equal(turn?.handled, true);
     else assert.equal(turn, undefined);
     return ctx;
   }
+  return {
+    cfg, stateDirectory, entry, apps, requests, calls, downloads, followUp, resultText, refined, question, guide,
+    sources, uploads, png, hooks, inspections, factory, context, delivery, incoming, admit,
+    rejectPoster(url) { rejectedPoster = url; },
+  };
+}
+
+test('Mask reviews OPC results before submitting selected originals to the verified WeChat recipient', async t => {
+  const {
+    cfg, stateDirectory, entry, apps, requests, calls, downloads, followUp, resultText, refined, question, guide,
+    sources, uploads, png, hooks, inspections, factory, context, delivery, incoming, rejectPoster,
+  } = setupOfficialOpc(t);
+  // The native hook prepares the owner workspace. The model decides whether to call a tool.
+  assert.equal(hooks.get('agent:bootstrap').options.name, 'xmy-mask-wechat-public-role');
+  const query = '我想要陕西的旅游海报产品';
   for (const Body of ['请整理会议纪要', '云南有哪些地方适合亲子玩？', query]) await incoming(Body);
   const workspace = nativeSessionWorkspace(cfg, stateDirectory, key(b));
   assert.equal(entry.spawnedCwd, workspace);
@@ -497,7 +511,7 @@ test('Mask reviews OPC results before submitting selected originals to the verif
   assert.equal(factory.create({ ...context, deliveryContext: { ...context.deliveryContext, to: a.fromUserId } }), null);
 
   delivery.length = 0;
-  rejectedPoster = sources[1];
+  rejectPoster(sources[1]);
   const all = await execute({ capabilityId, query: followUp });
   const partial = await select(all.batch, [1, 2, 3]);
   assert.equal(partial.mediaAvailable, 3);
@@ -614,6 +628,105 @@ test('Mask reviews OPC results before submitting selected originals to the verif
   assert.deepEqual(await execute({ capabilityId: 'opc/app_copy', query: copy }),
     { action: 'completed', sourceText: '晚风吹过湘江。' });
   assert.equal((await read({ id: doc.readId })).status, 'unavailable');
+});
+
+test('a submitted WeChat edit yields to a separate poster request and sends its result on a fresh turn', { timeout: 10000 }, async t => {
+  const streaming = Promise.withResolvers(), completed = Promise.withResolvers();
+  const queued = [], deliveries = [], runs = [];
+  let flushNext, finishEdit, model;
+  const f = setupOfficialOpc(t, {
+    channel: {
+      debounce: { createInboundDebouncer({ onFlush }) {
+        // Step through the three quiet windows in order, with no wall-clock sleeps.
+        flushNext = async () => {
+          assert.equal(queued.length, 1);
+          model = undefined;
+          await onFlush(queued.splice(0), ({ dispatch }) => dispatch());
+          assert.ok(model, 'expected a verified model turn');
+          await model; // Surface assertion failures caught by the production dispatcher.
+        };
+        return { enqueue(item) {
+          queued.push(item);
+          if (item.completion) completed.resolve();
+        } };
+      } },
+      reply: { dispatchReplyWithBufferedBlockDispatcher(options) { return model = answer(options); } },
+    },
+    stream(body, sources) {
+      const edit = body.app_id === 'app_design';
+      const result = { message_id: 'final', content: edit ? '改好了' : '三亚团', media: [{ type: 'image', url: sources[edit ? 2 : 0] }] };
+      const events = 'event: final_summary\ndata: ' + JSON.stringify(result) + '\n\nevent: done\ndata: {"ok":true}\n\n';
+      const stream = edit ? new ReadableStream({
+        pull(controller) {
+          finishEdit = () => { controller.enqueue(Buffer.from(events)); controller.close(); };
+          streaming.resolve();
+        },
+      }, { highWaterMark: 0 }) : events;
+      return new Response(stream, { headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  async function answer({ ctx, replyOptions, dispatcherOptions }) {
+    assert.equal(await f.admit(ctx), undefined);
+    const round = runs.push(replyOptions.runId);
+    const invocation = new AbortController();
+    const tools = f.factory.create({
+      ...f.context, sessionId: f.entry.sessionId, runId: replyOptions.runId,
+      assertInvocationCurrent: () => invocation.signal.throwIfAborted(),
+      delivery: { async send({ mediaUrl }) {
+        invocation.signal.throwIfAborted();
+        deliveries.push([round, readFileSync(mediaUrl, 'utf8')]);
+      } },
+    });
+    const call = async (name, args) => JSON.parse((await tools.find(tool => tool.name === 'xmy_mask_' + name)
+      .execute('call-' + round + '-' + name, args, invocation.signal)).content[0].text);
+    try {
+      if (round === 1) {
+        assert.equal(ctx.media[0].path, original);
+        const { files } = await call('office_read', {});
+        const edit = call('dispatch', { capabilityId: 'opc/app_design', query: ctx.Body, imageIds: [files[0].id] });
+        await Promise.race([streaming.promise, edit.then(() => assert.fail('edit ended before streaming'))]);
+        await f.incoming('查三亚海报');
+        assert.equal((await edit).action, 'pending');
+        const suppressed = await dispatcherOptions.deliver({ text: '还在处理' }, { kind: 'final' });
+        assert.equal(suppressed?.suppression?.reason, 'channel_transform');
+        return;
+      }
+      assert.equal(ctx.media, undefined);
+      let material;
+      if (round === 2) {
+        assert.equal(ctx.Body, '查三亚海报');
+        material = await call('dispatch', { capabilityId: 'opc/app_tours', query: ctx.Body });
+        assert.equal(material.sourceText, '三亚团', JSON.stringify(material));
+      } else {
+        assert.doesNotMatch(ctx.Body, /三亚|https?:|fixture-token/u);
+        material = JSON.parse(ctx.Body.slice(ctx.Body.indexOf('{')));
+        assert.equal(material.sourceText, '改好了');
+        assert.equal(material.submittedImageCount, 1);
+      }
+      const selected = { batch: material.batch, indices: [material.candidates[0].index] };
+      assert.equal((await call('send_media', selected)).mediaSubmitted, 1);
+      assert.equal((await call('send_media', selected)).mediaSubmitted, 0);
+    } finally { invocation.abort(); }
+  }
+  writeFileSync(join(f.stateDirectory, '.env'), 'XMY_MASK_OPC_TOKEN=fixture-token\n');
+  const staging = nativeStagingRoot(f.stateDirectory, b.accountId);
+  mkdirSync(staging, { recursive: true });
+  const original = join(staging, 'camera.png');
+  writeFileSync(original, f.png);
+  await f.incoming('[图片]', { MediaPath: original, MediaType: 'image/png' });
+  await f.incoming('帮我改图');
+  await flushNext();
+  await flushNext();
+  assert.deepEqual(deliveries, [[2, f.sources[0]]]);
+  finishEdit();
+  await completed.promise;
+  await flushNext();
+  assert.equal(new Set(runs).size, 3);
+  assert.deepEqual(f.uploads, [f.png]);
+  assert.deepEqual(f.calls.map(c => [c.app_id, c.message, c.attachments?.length]), [
+    ['app_design', '帮我改图', 1], ['app_tours', '查三亚海报', undefined],
+  ]);
+  assert.deepEqual(deliveries, [[2, f.sources[0]], [3, f.sources[2]]]);
 });
 
 test('an invalid snapshot cannot reserve historical ownership of an unused session', t => {

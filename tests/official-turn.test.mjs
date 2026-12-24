@@ -1124,6 +1124,52 @@ test('progress and queue notices never appear or consume the request before the 
   assert.deepEqual(f.reports, []);
 });
 
+test('late text starts a new ordinary task instead of repeatedly withdrawing an older answer', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = buffered(t, { generate: async (ctx, n) => {
+    if (n === 1) {
+      t.mock.timers.tick(4800);
+      await f.receive('查三亚海报');
+    }
+    return { text: '已答复' + n };
+  } });
+  await f.receive('整理报价');
+  await f.flush();
+  await f.flush();
+  assert.deepEqual(f.runs.map(x => x.Body), ['整理报价', '查三亚海报']);
+  assert.deepEqual(f.sent.map(x => x.payload.text), ['已答复1', '已答复2']);
+  assert.deepEqual(f.reports, []);
+});
+
+test('a long task can acknowledge once and the next progress question cannot submit the edit again', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const result = Promise.withResolvers();
+  let calls = 0;
+  const f = buffered(t, { generate: async (ctx, n) => {
+    const owner = f.hooks.memoryOwner({ agentId: 'mask', messageChannel: channel,
+      agentAccountId: ctx.AccountId, sessionKey: ctx.SessionKey, requesterSenderId: ctx.From });
+    const turn = f.hooks.intake.turnFor(owner, f.saved.get(ctx.SessionKey).sessionId);
+    const pending = turn.dispatch('opc/design', ctx.Body, ({ onSubmit }) => {
+      onSubmit();
+      calls++;
+      return result.promise;
+    });
+    if (n === 1) t.mock.timers.tick(20_000);
+    assert.equal((await pending).localNotice.action, 'pending');
+    return { text: n === 1 ? '正在处理，做好后发你。' : '还在等修图结果。' };
+  } });
+  await f.receive('把这两碗粉对调一下');
+  await f.flush();
+  await f.receive('处理了吗');
+  await f.flush();
+  assert.deepEqual(f.runs.map(x => x.Body), ['把这两碗粉对调一下', '处理了吗']);
+  assert.deepEqual(f.sent.map(x => x.payload.text), ['正在处理，做好后发你。', '还在等修图结果。']);
+  assert.equal(calls, 1);
+  f.hooks.intake.stopped({ sessions: [{ agentId: 'mask', sessionKey: key('one', 'peer-one') }] });
+  result.resolve({ action: 'completed' });
+  assert.deepEqual(f.reports, []);
+});
+
 test('an actionable error is not a withdrawn draft and does not replay an earlier request', async t => {
   const f = buffered(t, { generate: async (_, n) => {
     if (n === 1) {

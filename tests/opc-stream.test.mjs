@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import { readOpcResult } from '../plugins/xmy-mask-native/columbus.mjs';
+import { createCompanyClient } from '../plugins/xmy-mask-native/company.mjs';
 import { createOpcClient } from '../plugins/xmy-mask-native/opc.mjs';
 
 const image = { type: 'image', url: 'https://cdn.example.invalid/photo.png' };
@@ -32,9 +33,126 @@ function streamingClient(t, { waitForHeaders = false } = {}) {
     });
     return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
   });
-  const call = signal => client.dispatch('opc/app', '需求', crypto.randomUUID(), { sessionKey: 'wx', signal });
+  const call = (signal, options) => client.dispatch('opc/app', '需求', crypto.randomUUID(), { sessionKey: 'wx', signal, ...options });
   return { call, requests };
 }
+
+function imageDispatch(fetchImpl, options) {
+  const opc = createOpcClient({ origin: 'https://opc.example.invalid', companyId: 'company' },
+    () => 'fixture', (url, init) => url.endsWith('/apps')
+      ? Response.json([{ id: 'app', is_virtual_human: true, name: 'app' }]) : fetchImpl(url, init));
+  const wechatOwner = { sessionKey: 'wx', accountId: 'one', fromUserId: 'peer' };
+  return createCompanyClient({ opc, wechatOwner }).dispatch('opc/app', '修图', 'edit', {
+    prepareImages: () => ({
+      images: [{ mime: 'image/png', read: () => Buffer.from('fixture') }],
+      verify: options.assertCurrent ?? (() => {}),
+    }),
+    ...options,
+  });
+}
+
+test('OPC marks only the verified chat POST and hands off a live stream before reading the final result', async () => {
+  const events = [];
+  let source, released = false;
+  const body = new ReadableStream({ start(controller) { source = controller; } });
+  const result = imageDispatch(url => {
+    if (url.includes('/uploads/media?')) {
+      events.push('upload');
+      return Response.json({ media: { url: 'https://media.invalid/source' } });
+    }
+    events.push('post');
+    return new Response(body, { headers: { 'content-type': 'text/event-stream; charset=utf-8' } });
+  }, {
+    assertCurrent() {
+      if (released) throw Error('tool invocation expired');
+      events.push('verify');
+    },
+    onSubmit() { events.push('submit'); },
+    onStreaming() {
+      events.push('stream');
+      released = true;
+      return async () => {
+        await setImmediate();
+        events.push('verify owner');
+      };
+    },
+  });
+  await setImmediate();
+  assert.deepEqual(events.filter(e => e !== 'verify'), ['upload', 'submit', 'post', 'stream']);
+  assert.equal(events[events.indexOf('submit') - 1], 'verify');
+  source.enqueue(new TextEncoder().encode('event: done\ndata: {"ok":true,"answer":"完成"}\n\n'));
+  assert.deepEqual(await result, { action: 'completed', reply: '完成', submittedImageCount: 1 });
+  assert.deepEqual(events.slice(-2), ['stream', 'verify owner']);
+});
+
+test('OPC distinguishes failed uploads, rejected chat requests and invalid response streams', async () => {
+  for (const [phase, response, action] of [
+    ['upload', new Response(null, { status: 503 }), 'image_upload_failed'],
+    ['stale', null, 'image_upload_failed'],
+    ['chat', new Response(null, { status: 401 }), 'provider_unauthorized'],
+    ['chat', new Response(null, { status: 503 }), 'unavailable'],
+    ['chat', Response.json({ ok: true }), 'unavailable'],
+    ['chat', new Response(null, { headers: { 'content-type': 'text/event-stream' } }), 'unavailable'],
+  ]) {
+    const events = [];
+    const result = await imageDispatch(url => {
+      if (url.includes('/uploads/media?')) {
+        events.push('upload');
+        return phase === 'upload' ? response : Response.json({ media: { url: 'https://media.invalid/source' } });
+      }
+      events.push('post');
+      return response;
+    }, {
+      assertCurrent() { if (phase === 'stale' && events.length) throw Error('ownership changed'); },
+      onSubmit() { events.push('submit'); },
+      onStreaming() { events.push('stream'); },
+    });
+    assert.deepEqual(result, { action });
+    assert.deepEqual(events, phase === 'chat' ? ['upload', 'submit', 'post'] : ['upload']);
+  }
+});
+
+test('OPC rejects stale results after either a handoff or a callback without a new verifier', async () => {
+  for (const handoff of [true, false]) {
+    let streaming = false, checked = false;
+    const result = await imageDispatch(url => url.includes('/uploads/media?')
+      ? Response.json({ media: { url: 'https://media.invalid/source' } })
+      : new Response('event: done\ndata: {"ok":true,"answer":"完成"}\n\n',
+        { headers: { 'content-type': 'text/event-stream' } }), {
+      assertCurrent() {
+        if (streaming) { checked = 'current'; throw Error('expired'); }
+      },
+      onStreaming() {
+        streaming = true;
+        if (handoff) return async () => { await setImmediate(); checked = 'owner'; throw Error('changed'); };
+      },
+    });
+    assert.deepEqual(result, { action: 'unavailable' });
+    assert.equal(checked, handoff ? 'owner' : 'current');
+  }
+});
+
+test('cancelling the asynchronous result check releases the OPC queue without retaining the old owner', async t => {
+  const { call, requests } = streamingClient(t);
+  const controller = new AbortController();
+  let checking = false;
+  const first = call(controller.signal, {
+    onStreaming: () => () => { checking = true; return new Promise(() => {}); },
+  });
+  await setImmediate();
+  requests[0].emit('event: done\ndata: {"ok":true,"answer":"旧结果"}');
+  const second = call();
+  await setImmediate();
+  assert.equal(checking, true);
+  assert.equal(requests.length, 1);
+  controller.abort(new Error('stopped'));
+  await assert.rejects(first, controller.signal.reason);
+  await setImmediate();
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].fresh, 'true');
+  requests[1].emit('event: done\ndata: {"ok":true,"answer":"新结果"}');
+  assert.deepEqual(await second, { action: 'completed', reply: '新结果' });
+});
 
 test('OPC keeps a single stream beyond two minutes while workflow and agent events arrive', async t => {
   const { call, requests } = streamingClient(t);

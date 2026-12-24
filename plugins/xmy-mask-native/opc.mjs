@@ -99,12 +99,13 @@ export function createOpcClient({ origin, companyId, knowledgeBaseId }, readToke
     return login;
   }
 
-  async function request(path, options, assertCurrent) {
+  async function request(path, options, assertCurrent, onSubmit) {
     const initial = currentToken();
     const send = async credential => {
       options.signal.throwIfAborted();
       await assertCurrent?.();
       options.signal.throwIfAborted();
+      onSubmit?.();
       return fetchImpl(origin + '/api/v1/studio/' + path, {
         ...options, redirect: 'error',
         headers: { ...options.headers, 'X-OPC-Company-ID': companyId, Authorization: 'Bearer ' + credential },
@@ -229,9 +230,9 @@ export function createOpcClient({ origin, companyId, knowledgeBaseId }, readToke
     };
   }
 
-  async function run(id, query, requestId, { signal, sessionKey, assertCurrent, prepareImages }) {
+  async function run(id, query, requestId, { signal, sessionKey, assertCurrent, prepareImages, onSubmit, onStreaming }) {
     signal?.throwIfAborted();
-    assertCurrent?.();
+    await assertCurrent?.();
     const timeout = new AbortController();
     const stop = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
     let timeoutPhase = 'connect', idle;
@@ -274,7 +275,7 @@ export function createOpcClient({ origin, companyId, knowledgeBaseId }, readToke
           ...(fresh ? { 'X-OPC-Fresh-Context': 'true' } : {}),
         },
         body: JSON.stringify(body),
-      }, verify), stop);
+      }, verify, onSubmit), stop);
       stop.throwIfAborted();
       if (!response) return { action: status };
       if (!response.body || !/^text\/event-stream(?:\s*;|$)/iu.test(response.headers.get('content-type') ?? '')) {
@@ -283,9 +284,21 @@ export function createOpcClient({ origin, companyId, knowledgeBaseId }, readToke
       }
       timeoutPhase = 'idle';
       onProgress();
+      // An accepted stream may outlive the tool invocation. Its owner must
+      // still be verified before any result can become follow-up context.
+      let verifyResult;
+      try {
+        verifyResult = onStreaming?.();
+      } catch (error) {
+        await waitFor(response.body.cancel(), stop);
+        throw error;
+      }
       const result = await readOpcResult(response.body, { signal: stop, onProgress, inputs: body.attachments });
       stop.throwIfAborted();
-      assertCurrent?.();
+      if (typeof verifyResult === 'function') {
+        await waitFor(verifyResult(), stop);
+        stop.throwIfAborted();
+      } else await assertCurrent?.();
       if (result.action === 'completed' || result.action === 'needs_input') {
         owners.set(id, sessionKey);
         if (body.attachments?.length) return { ...result, submittedImageCount: body.attachments.length };

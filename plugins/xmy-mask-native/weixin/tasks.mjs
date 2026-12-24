@@ -1,0 +1,118 @@
+// The SDK owns the chat turn. Once submitted, an OPC stream can finish
+// independently. Only a fresh, verified turn may deliver a late result.
+const notice = (action, reply) => ({ localNotice: { action, reply } });
+const waiting = () => notice('pending', '原委托仍在处理中，结果回来后单独答复。没有新发起第二项委托。');
+const backgroundAfterMs = 20_000;
+
+export function createWechatTasks({ enqueue, report }) {
+  const jobs = new Set();
+  const active = new Map();
+
+  function begin(item, runId, interrupted) {
+    const { owner, sessionId, lane, verify, completion } = item;
+    const key = owner.sessionKey;
+    const sent = new Set();
+    const turn = {
+      runId, sessionId, scope: lane.scope, lane, batches: new Map(),
+      deferred: false, answered: false, announce: false,
+      busy: [...jobs].some(job => job.scope === lane.scope),
+      async dispatch(capabilityId, query, invoke, signal) {
+        signal?.throwIfAborted();
+        lane.controller.signal.throwIfAborted();
+        if (completion) return notice('result_only', '本轮只交付已返回的结果，不再次委托。');
+        if (sent.has(capabilityId)) return notice('already_submitted', '这项委托已提交过，请依据已有结果回复。未确认结果也不要自动重派。');
+        const prior = [...jobs].find(j => j.scope === lane.scope && j.capabilityId === capabilityId);
+        if (prior) return prior.queued
+          ? notice('received', '回执已收到，正在核对，稍后单独回复。不要再次提交。') : waiting();
+        if (!lane.sealed && lane.queued) return notice('superseded', '有新输入，尚未提交，等待合并后处理。');
+
+        // Freeze the original user message before any side effects. New
+        // uploads and instructions cannot amend an order already in flight.
+        lane.sealed = true;
+        const request = lane.previous?.text;
+        const controller = new AbortController();
+        const release = Promise.withResolvers();
+        let detached = false;
+        const cancel = () => controller.abort();
+        const job = {
+          key, scope: lane.scope, capabilityId, controller,
+          yield(announce = false) {
+            if (detached || controller.signal.aborted || job.queued) return;
+            detached = true;
+            turn.deferred = true;
+            turn.announce ||= announce;
+            signal?.removeEventListener('abort', cancel);
+            release.resolve(waiting());
+          },
+        };
+        jobs.add(job);
+        signal?.addEventListener('abort', cancel, { once: true });
+        // Waiting for the application queue or a large upload must also
+        // yield the chat, even before the actual chat/stream request.
+        const timer = setTimeout(() => job.yield(true), backgroundAfterMs).unref();
+        if (interrupted()) job.yield();
+        const execute = async () => {
+          let result;
+          try {
+            result = await invoke({
+              signal: controller.signal, assertCurrent: verify,
+              onSubmit: () => sent.add(capabilityId), onStreaming: () => verify,
+            });
+          } catch (error) {
+            if (!detached) throw error;
+            result = { action: 'unavailable' };
+          } finally {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', cancel);
+          }
+          controller.signal.throwIfAborted();
+          if (!detached) {
+            turn.answered = true;
+            return result;
+          }
+
+          // The queue receives no old tool or delivery handle and rechecks
+          // the workspace before preparing the model-visible material.
+          await verify();
+          controller.signal.throwIfAborted();
+          job.queued = true;
+          try {
+            await enqueue({ owner, sessionId, verify, begin: item.begin,
+              lane: { scope: lane.scope, controller, sealed: true, queued: 1 },
+              completion: { capabilityId, query, request, result }, job });
+          } catch (error) {
+            jobs.delete(job);
+            throw error;
+          }
+        };
+        job.done = execute().finally(() => { if (!job.queued) jobs.delete(job); });
+        job.done.catch(() => { if (detached && !controller.signal.aborted) report(); });
+        return Promise.race([job.done, release.promise]);
+      },
+    };
+    active.set(key, turn);
+    return turn;
+  }
+
+  return {
+    begin,
+    end(key, turn, job) {
+      if (job) jobs.delete(job);
+      if (active.get(key) === turn) active.delete(key);
+    },
+    get(key) { return active.get(key); },
+    interrupt(scope) {
+      for (const job of jobs) if (job.scope === scope) job.yield();
+    },
+    stop(key) {
+      for (const job of jobs) if (job.key === key) {
+        job.controller.abort();
+        jobs.delete(job);
+      }
+      const turn = active.get(key);
+      turn?.lane.controller.abort();
+      turn?.lane.typing?.stop();
+    },
+    async drain() { await Promise.allSettled([...jobs].map(job => job.done)); },
+  };
+}

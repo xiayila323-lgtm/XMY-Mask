@@ -69,14 +69,16 @@ export function createCompanyClient({ endpoint, credential, binding, opc, wechat
       };
     },
 
-    async dispatch(capabilityId, query, requestId, { signal, assertCurrent, prepareImages } = {}) {
+    async dispatch(capabilityId, query, requestId, { signal, assertCurrent, prepareImages, onSubmit, onStreaming } = {}) {
       const useOpc = opc && isOpcCapability(capabilityId);
       if (useOpc ? !paired : !configured) return { action: 'unconfigured' };
       if ((!useOpc && !safeId(capabilityId)) || !safeId(requestId) || typeof query !== 'string' ||
           !query.trim() || query.length > 12000) return denied;
       if (useOpc) {
-        assertCurrent?.();
-        return opc.dispatch(capabilityId, query, requestId, { signal, assertCurrent, prepareImages, sessionKey: wechatOwner.sessionKey });
+        await assertCurrent?.();
+        return opc.dispatch(capabilityId, query, requestId, {
+          signal, assertCurrent, prepareImages, onSubmit, onStreaming, sessionKey: wechatOwner.sessionKey,
+        });
       }
       try {
         const permission = await post('authorizations:check', { capabilityId }, requestId);
