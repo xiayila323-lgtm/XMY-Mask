@@ -235,6 +235,19 @@ test('quota failures and stale grants cannot allow a model run or become queued 
   assert.doesNotMatch(JSON.stringify(f.warnings), new RegExp(token + '|' + a.mobile));
 });
 
+test('saving a balance answer cannot cause a second recharge notice or submit usage', async t => {
+  const notices = [], a = bind('one');
+  const f = fixture(t, ({ data }) => data.status ? success() : Response.json(denied),
+    identity => notices.push(identity));
+  f.wb.bound(a);
+  await f.wb.flush();
+  f.wb.assistantMessage(owner(a), { id: 'balance', content: '你现在还剩 0 积分。' + denied.message });
+  await f.wb.flush();
+  assert.equal(f.calls[1].data.role, 'assistant');
+  assert.equal('usage' in f.calls[1].data, false);
+  assert.deepEqual(notices, []);
+});
+
 test('only the current assistant receipt notifies exhaustion and notice failure cannot replay a charge', async t => {
   const notices = [], a = bind('one'), b = bind('two', '2');
   const f = fixture(t, ({ data }) => data.status ? success() : Response.json(denied),

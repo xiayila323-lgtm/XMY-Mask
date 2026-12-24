@@ -60,6 +60,18 @@ function hasWorkspace(entry, workspace) {
     workspaceModes.has(entry.permissionMode);
 }
 
+// Only a standalone request for the sender's own points. Leave other accounts,
+// loyalty schemes, rules, arithmetic and combined tasks to normal conversation.
+function asksForBalance(text) {
+  if (typeof text !== 'string' || text.length > 100) return false;
+  const query = text.replace(/\s+/gu, '').replace(/[呀啊呢吗啦了]?[？?。！!～~]*$/u, '')
+    .replace(/^(?:请问|麻烦|请)?(?:帮我|给我|替我)?(?:查[询看]?|看看|看|告诉我)?(?:一下|下)?/u, '')
+    .replace(/^(?:现在|目前|当前)?(?:我(?:的|账户里?)?)?(?:现在|目前|当前)?/u, '')
+    .replace(/^(?:工作台|Mask|OPC)的?/iu, '');
+  return /^(?:(?:剩余|可用)?积分(?:余额)?|余额)(?:查询|(?:现在|目前|当前)?(?:是|为|还)?(?:剩下?|有)?多少(?:个?积分|分|点)?)?$/u.test(query) ||
+    /^(?:还)?(?:剩下?|有|能用)?多少个?(?:可用)?积分$/u.test(query);
+}
+
 export function createOfficialWechatTurn({ stateDirectory, current, resolve, session, route, report, opc, workbench, pluginDir, vision, runtime, send, stockPackage, renderWechatText = text => text }) {
   const reminders = createOfficialWechatOutput({ stateDirectory, current, resolve, activeTurn: () => undefined, report });
   const approvedReplies = new Map();
@@ -298,18 +310,26 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
 
   // Keep account data and credit decisions outside the model and its usage
   // receipts. A phone or grant may have changed while the request was in flight.
-  async function checkQuota(owner, verify, signal) {
+  async function checkQuota(owner, verify, signal, question) {
     await verify();
     signal?.throwIfAborted();
     let result;
     try { result = await workbench.quota(owner, signal); }
     catch { /* Treat faults like an unavailable reply; never log the request. */ }
-    const { cfg } = await verify();
+    const { cfg, sessionId } = await verify();
     signal?.throwIfAborted();
-    if (result?.status === 'allow') return;
-    if (result?.status === 'deny') {
-      return { cfg, text: result.message?.trim() || '积分已用完，充值后就能继续了。' };
+    const denial = result?.status === 'deny' ? result.message?.trim() || '积分已用完，充值后就能继续了。' : '';
+    if ((result?.status === 'allow' || denial) && Number.isFinite(result.remainingPoints) && asksForBalance(question)) {
+      const text = '你现在还剩 ' + result.remainingPoints + ' 积分。' + denial;
+      // Register only after the quiet window settles. The normal Tencent receipt
+      // confirms delivery before the workbench saves the reply without usage.
+      return { cfg, text, track(runId) {
+        replies?.begin(owner, sessionId, runId);
+        replies?.capture(owner.sessionKey, sessionId, runId || randomUUID(), text);
+      } };
     }
+    if (result?.status === 'allow') return;
+    if (denial) return { cfg, text: denial };
     if (result?.status === 'unlinked') return { cfg, text: '请先从工作台绑定微信，再继续使用。' };
     logException(report, 'workbench-quota', 'Could not verify workbench quota');
     return { cfg, text: '暂时查不到积分，请稍后再试。' };
@@ -389,9 +409,12 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
           return stop();
         }
         if (workbench?.quota) {
-          const notice = await checkQuota(owner, verify, context.abortSignal);
+          const question = !uploads.media.size && !event.images?.length && !event.suppressUserDelivery
+            ? (source.ReplyToIsQuote ? source.CommandBody : text) : undefined;
+          const notice = await checkQuota(owner, verify, context.abortSignal, question);
           if (notice) {
             for (const item of uploads.batch) item.pending = true;
+            notice.track?.(event.runId);
             const queuedFinal = context.dispatcher.sendFinalReply({ text: notice.text });
             context.recordProcessed?.('completed', { reason: 'wechat_quota' });
             context.markIdle?.('message_completed');

@@ -395,8 +395,10 @@ export function openWorkbench({ stateDirectory, origin, token, now = Date.now, r
     });
     // Only the consumer that removed this exact receipt may notify. An HTTP
     // duplicate can be the first observed success after a network timeout.
-    if (removed && onExhausted && row.kind === 'message' && result?.can_continue === false &&
-        JSON.parse(row.body).role === 'assistant') {
+    if (removed && onExhausted && row.kind === 'message' && result?.can_continue === false) {
+      const { role, usage } = JSON.parse(row.body);
+      // A balance lookup has no inference usage and cannot exhaust the account.
+      if (role !== 'assistant' || !usage) return;
       const grant = byBinding.get(row.binding);
       if (grant?.status !== 'bound' || grant.account !== row.account ||
           byPhone.get(phoneKey(grant.mobile))?.binding !== row.binding) return;

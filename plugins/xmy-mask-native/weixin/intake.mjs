@@ -144,7 +144,7 @@ export function createWechatIntake({ runtime, send, report, startTyping, prepare
       // Check the final batch, not each input or the SDK's re-entry. Detached
       // results also start a fresh model run and must pass the same check.
       if (checkQuota) {
-        const notice = await checkQuota(owner, verify, signal);
+        const notice = await checkQuota(owner, verify, signal, completion || lane.previous ? undefined : text);
         // A supplement can arrive while the workbench answers. Keep the
         // original request with it, without sending a second notice or draft.
         if (lane.queued) {
@@ -161,6 +161,8 @@ export function createWechatIntake({ runtime, send, report, startTyping, prepare
             notice.text = '之前的委托已返回，暂时没法整理。' + notice.text;
           }
           finish();
+          // The buffered WeChat receipt can arrive without a run ID.
+          notice.track?.();
           await sendWechatPayload(send, notice.cfg, owner, { text: notice.text }, signal, runId);
           return;
         }

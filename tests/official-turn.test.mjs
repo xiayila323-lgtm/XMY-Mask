@@ -276,6 +276,21 @@ if (process.env.XMY_QR_ROUTING_SDK && process.env.XMY_QR_TENCENT_DIST) {
     assert.equal(rows[0].conversation_id, rows[1].conversation_id);
     assert.equal(rows[0].usage, undefined);
     assert.deepEqual(rows[1].usage, { input_tokens: 100, output_tokens: 20, total_tokens: 120 });
+
+    const inquiry = weixinMessageToMsgContext({ from_user_id: 'peer-one', message_id: 'provider-2',
+      create_time_ms: 1797100000123, item_list: [{ type: 1, text_item: { text: '我现在还剩下多少积分' } }] }, 'one');
+    const lookup = { ...send, runId: '7bb2583f-b2b1-4621-a63a-ed62a984d281' };
+    const decision = await f.incoming('one', finalizeInboundContext(inquiry), lookup.runId);
+    assert.equal(decision.queuedFinal, true);
+    const balance = render(f.replies.get('one').at(-1).text);
+    assert.match(balance, /1 积分/u);
+    const confirmed = await applyWeixinMessageSendingHook({ ...lookup, text: balance });
+    assert.equal(confirmed.cancelled, false);
+    emitWeixinMessageSent({ ...lookup, content: confirmed.text, success: true });
+    await new Promise(resolve => setImmediate(resolve));
+    await workbench.flush();
+    assert.deepEqual(rows.slice(2).map(r => [r.role, r.content, r.usage]),
+      [['user', '我现在还剩下多少积分', undefined], ['assistant', balance, undefined]]);
   });
 }
 
@@ -933,7 +948,11 @@ function buffered(t, { generate = async () => ({ text: '处理完了' }), delive
   };
   const f = fixture(undefined, {
     runtime, opc, vision: { detectMime }, report: row => reports.push(row),
-    workbench: { quota, userMessage(_owner, row) { input.push(row); }, assistantMessage(_owner, row) { output.push(row); } },
+    workbench: {
+      quota,
+      userMessage(_owner, row) { input.push(row); },
+      assistantMessage(owner, row) { output.push({ ...row, accountId: owner.accountId }); },
+    },
     async send({ accountId, to, session, payloads: [payload] }) {
       const context = { channelId: channel, accountId, conversationId: to };
       const event = { to, content: payload.text };
@@ -964,6 +983,98 @@ function buffered(t, { generate = async () => ({ text: '处理完了' }), delive
   const detach = (id = 'one') => debouncer.detach(key(id, 'peer-' + id));
   return { ...f, runs, sent, input, output, reports, outcomes, receive, upload, detach, flush: id => detach(id)() };
 }
+
+test('personal balance questions use one fresh workbench result per owner without model usage', async t => {
+  const checks = [];
+  const balances = { one: 17.654327, two: 36.25 };
+  const f = buffered(t, { quota: async ({ accountId }) => {
+    checks.push(accountId);
+    return { status: 'allow', billingEnabled: balances[accountId] > 0, remainingPoints: balances[accountId] };
+  } });
+  await f.receive('我现在还剩下多少积分');
+  await f.receive('查一下余额', 'two');
+  await Promise.all([f.flush(), f.flush('two')]);
+  balances.one = 0;
+  await f.receive('我的积分还有多少？');
+  await f.flush();
+  assert.deepEqual(checks.sort(), ['one', 'one', 'two']);
+  assert.equal(f.runs.length, 0);
+  assert.equal(f.sent.length, 3);
+  const balancesSent = account => f.sent.filter(s => s.to === 'peer-' + account)
+    .map(s => s.payload.text.match(/\d+(?:\.\d+)?/gu)?.map(Number));
+  assert.deepEqual(balancesSent('one'), [[17.654327], [0]]);
+  assert.deepEqual(balancesSent('two'), [[36.25]]);
+  assert.doesNotMatch(f.sent[2].payload.text, /充值/u);
+  assert.ok(f.sent.every(s => s.to === 'peer-' + s.accountId));
+  assert.deepEqual(f.output.map(r => [r.accountId, r.content, r.usage]).sort(),
+    f.sent.map(s => [s.accountId, s.payload.text, undefined]).sort());
+  assert.equal(new Set(f.output.map(r => r.id)).size, 3);
+});
+
+test('balance delivery requires confirmation and an exhausted grant keeps the workbench notice', async t => {
+  const failed = buffered(t, { delivery: 'failed', quota: async () =>
+    ({ status: 'allow', billingEnabled: true, remainingPoints: 8.25 }) });
+  await failed.receive('查积分');
+  await failed.flush();
+  assert.match(failed.sent[0].payload.text, /8\.25/u);
+  assert.equal(failed.output.length, 0);
+  assert.equal(failed.runs.length, 0);
+  const empty = buffered(t, { quota: async () =>
+    ({ status: 'deny', billingEnabled: true, remainingPoints: 0, message: '本月积分已用完，请充值。' }) });
+  await empty.receive('查积分');
+  await empty.flush();
+  assert.match(empty.sent[0].payload.text, /0 积分/u);
+  assert.match(empty.sent[0].payload.text, /本月积分已用完，请充值。/u);
+  assert.equal(empty.runs.length, 0);
+});
+
+test('balance lookup preserves pending files and ignores quoted balance requests', async t => {
+  const f = buffered(t, { quota: async () => ({ status: 'allow', remainingPoints: 1.000001 }) });
+  const path = await f.upload('pending.png');
+  await f.receive('帮我看看我的剩余积分');
+  await f.flush();
+  assert.match(f.sent[0].payload.text, /1\.000001 积分/u);
+  assert.equal(f.runs.length, 0);
+  await f.receive('图里是什么');
+  await f.flush();
+  assert.equal(f.runs[0].media[0].path, path);
+  assert.equal(await f.receive('查积分', 'one', {
+    ReplyToIsQuote: true, ReplyToBody: '查积分', CommandBody: '这句话什么意思',
+  }), undefined);
+});
+
+test('personal balance handling leaves other accounts, points rules and mixed requests to Mask', async t => {
+  const f = buffered(t, { quota: async () => ({ status: 'allow', billingEnabled: true, remainingPoints: 29.125 }) });
+  const other = ['帮我查一下小王还有多少积分', '查一下银行卡余额', '积分怎么算？', '把“查积分”翻译成英文'];
+  for (const text of other) {
+    await f.receive(text);
+    await f.flush();
+  }
+  await f.receive('帮我写一段文案');
+  await f.receive('查积分');
+  await f.flush();
+  assert.deepEqual(f.runs.map(r => r.Body), [...other, '帮我写一段文案\n查积分']);
+  assert.doesNotMatch(JSON.stringify(f.runs.slice(0, other.length)), /29\.125/u);
+});
+
+test('a correction arriving during a balance check supersedes the unsent answer', async t => {
+  const pending = Promise.withResolvers(), started = Promise.withResolvers();
+  const f = buffered(t, { quota: async () => {
+    started.resolve();
+    await pending.promise;
+    return { status: 'allow', billingEnabled: true, remainingPoints: 7.125 };
+  } });
+  await f.receive('查积分');
+  const run = f.flush();
+  await started.promise;
+  await f.receive('算了，改成帮我写个标题');
+  pending.resolve();
+  await run;
+  await f.flush();
+  assert.deepEqual(f.runs.map(r => r.Body), ['查积分\n算了，改成帮我写个标题']);
+  assert.deepEqual(f.sent.map(s => s.payload.text), ['处理完了']);
+  assert.deepEqual(f.output.map(r => r.content), ['处理完了']);
+});
 
 test('workbench checks the merged turn once before inference, preserves uploads and rechecks after recharge', async t => {
   const checks = [];
