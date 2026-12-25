@@ -946,9 +946,11 @@ function buffered(t, { generate = async () => ({ text: '处理完了' }), delive
       }, replyOptions.abortSignal);
       f.hooks.modelOutput({
         runId, sessionId: f.saved.get(ctx.SessionKey).sessionId, assistantTexts: [payload.text],
-        lastAssistant: replyOptions.abortSignal.aborted ? { stopReason: 'aborted' } : undefined,
+        lastAssistant: replyOptions.abortSignal.aborted ? { stopReason: 'aborted' } :
+          payload.terminated ? { stopReason: 'toolUse' } : undefined,
         usage: { input: 36, cacheRead: 4, output: 10 },
       }, { channel, sessionKey: ctx.SessionKey });
+      if (payload.terminated) return;
       const info = { kind: 'final' };
       const prepared = await dispatcherOptions.beforeDeliver(payload, info);
       if (!prepared) return;
@@ -1179,7 +1181,93 @@ test('corrections during the quota call never emit a stale reply or an extra ref
   assert.deepEqual(f.sent.map(s => s.payload.text), ['余额不足']);
 });
 
-test('a late digital worker result stays available without an unpaid follow-up model run', async t => {
+test('a terminal result replaces model prose and carries the first turn usage only once', async t => {
+  const f = buffered(t, {
+    opc: { material: ({ result }) => ({ sourceText: result.reply }) },
+    generate: async (ctx, n, emit) => {
+      const owner = f.hooks.memoryOwner({ agentId: 'mask', messageChannel: channel,
+        agentAccountId: ctx.AccountId, sessionKey: ctx.SessionKey, requesterSenderId: ctx.From });
+      const turn = f.hooks.intake.turnFor(owner, f.saved.get(ctx.SessionKey).sessionId);
+      if (n === 1) {
+        await f.receive('一月份');
+        return { text: '未发草稿' };
+      }
+      turn.direct.push({ result: { reply: '一月欧洲团 9800 元' } }, { result: { reply: '第二项委托的原文' } });
+      await emit('final', { text: 'No answer was returned. Ask again if you still need one.', isStatusNotice: true, isError: true });
+      return { terminated: true };
+    },
+  });
+  await f.receive('查询欧洲团');
+  await f.flush();
+  await f.flush();
+  assert.deepEqual(f.sent.map(r => r.payload.text), ['一月欧洲团 9800 元', '第二项委托的原文']);
+  assert.deepEqual(f.output.map(r => r.usage), [{ input: 80, output: 20, total: 100 }, undefined]);
+  assert.equal(new Set(f.output.map(r => r.id)).size, 2);
+  assert.deepEqual(f.reports, []);
+});
+
+test('a direct background result uses no new inference or repeated charge and respects changed grants', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const ready = Promise.withResolvers();
+  let checks = 0;
+  const f = buffered(t, {
+    quota: async () => { checks++; return { status: 'allow' }; },
+    opc: { material: ({ result }) => ({ sourceText: result.reply }) },
+    generate: async ctx => {
+      const owner = f.hooks.memoryOwner({ agentId: 'mask', messageChannel: channel,
+        agentAccountId: ctx.AccountId, sessionKey: ctx.SessionKey, requesterSenderId: ctx.From });
+      const turn = f.hooks.intake.turnFor(owner, f.saved.get(ctx.SessionKey).sessionId);
+      const job = turn.dispatch('opc/plan', ctx.Body, () => ready.promise);
+      t.mock.timers.tick(20_000);
+      turn.status = (await job).localNotice.action;
+      return { terminated: true };
+    },
+  });
+  for (const id of ['one', 'two']) {
+    await f.receive('给个计划', id);
+    await f.flush(id);
+  }
+  ready.resolve({ action: 'completed', reply: '计划正文' });
+  await new Promise(resolve => setImmediate(resolve));
+  f.saved.get(key('two', 'peer-two')).sessionId = 'replacement';
+  await f.flush('two');
+  await f.flush('one');
+  assert.equal(checks, 2);
+  assert.equal(f.runs.length, 2);
+  assert.equal(f.sent.length, 3);
+  assert.deepEqual(f.sent.filter(x => x.payload.text === '计划正文').map(x => x.accountId), ['one']);
+  assert.deepEqual(f.output.map(x => x.usage?.total), [50, 50, undefined]);
+  assert.equal(f.reports.length, 1);
+});
+
+test('an interrupting message keeps its own usage separate from a silent deferred order', async t => {
+  const ready = Promise.withResolvers();
+  const f = buffered(t, {
+    opc: { material: ({ result }) => ({ sourceText: result.reply }) },
+    generate: async (ctx, n) => {
+      if (n === 2) return { text: '新话题的回答' };
+      const owner = f.hooks.memoryOwner({ agentId: 'mask', messageChannel: channel,
+        agentAccountId: ctx.AccountId, sessionKey: ctx.SessionKey, requesterSenderId: ctx.From });
+      const turn = f.hooks.intake.turnFor(owner, f.saved.get(ctx.SessionKey).sessionId);
+      const job = turn.dispatch('opc/design', ctx.Body, () => ready.promise);
+      await f.receive('换个话题');
+      turn.status = (await job).localNotice.action;
+      return { terminated: true };
+    },
+  });
+  await f.receive('海报设计');
+  await f.flush();
+  assert.equal(f.sent.length, 0);
+  await f.flush();
+  ready.resolve({ action: 'completed', reply: '原任务结果' });
+  await new Promise(resolve => setImmediate(resolve));
+  await f.flush();
+  assert.deepEqual(f.output.map(x => [x.content, x.usage?.total ?? x.usage.input + x.usage.output]),
+    [['新话题的回答', 50], ['原任务结果', 50]]);
+  assert.deepEqual(f.reports, []);
+});
+
+test('a late result requiring composition stays available without an unpaid follow-up model run', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const ready = Promise.withResolvers(), retained = [];
   let checks = 0;
@@ -1190,7 +1278,7 @@ test('a late digital worker result stays available without an unpaid follow-up m
       const owner = f.hooks.memoryOwner({ agentId: 'mask', messageChannel: channel,
         agentAccountId: ctx.AccountId, sessionKey: ctx.SessionKey, requesterSenderId: ctx.From });
       const turn = f.hooks.intake.turnFor(owner, f.saved.get(ctx.SessionKey).sessionId);
-      const job = turn.dispatch('opc/design', ctx.Body, () => ready.promise);
+      const job = turn.dispatch('opc/design', ctx.Body, () => ready.promise, undefined, 'compose');
       t.mock.timers.tick(20_000);
       await job;
       return { text: '正在处理' };

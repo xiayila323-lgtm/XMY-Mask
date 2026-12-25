@@ -32,6 +32,7 @@ export function createWorkbenchReplies(workbench, renderWechatText) {
   const pending = new Map();
   const turnKey = (session, id) => id ? digest('turn', session, id) : session;
   const receipt = (account, peer, id, content) => digest('sent', account, peer, id, content);
+  const render = text => Promise.resolve().then(() => renderWechatText(text)).then(value => digest(value)).catch(() => undefined);
   const balanceKey = (owner, sessionId) =>
     digest('balance', owner.sessionKey, sessionId, owner.savedAt, owner.storageKey);
   function keep(key, row) {
@@ -53,7 +54,16 @@ export function createWorkbenchReplies(workbench, renderWechatText) {
       const prior = continued && pending.get(key);
       const carry = prior && prior.sessionId === sessionId && prior.owner.savedAt === owner.savedAt
         ? prior.reported ?? prior.carry : undefined;
-      keep(key, { owner, sessionId, carry });
+      const turn = { owner, sessionId, carry };
+      keep(key, turn);
+      // A terminal tool has usage but no assistant prose. Bind that usage
+      // once to the first actual reply, still requiring Tencent's receipt.
+      return (id, text) => {
+        const u = turn.reported;
+        turn.reported = undefined;
+        const usage = u && { input: u.input_tokens, output: u.output_tokens, total: u.total_tokens };
+        keep(key, { owner, sessionId, reply: { id, usage, rendered: render(text), expires: Date.now() + 120_000 } });
+      };
     },
     capture(sessionKey, sessionId, runId, text, usage, balance) {
       const turn = pending.get(turnKey(sessionKey, runId)) ?? pending.get(sessionKey);
@@ -72,8 +82,7 @@ export function createWorkbenchReplies(workbench, renderWechatText) {
       };
       if (current) turn.reported = turn.carry ? replyUsage(usage) : current;
       if (typeof text !== 'string' || !text.trim() || text.trim() === 'NO_REPLY') return;
-      const rendered = Promise.resolve().then(() => renderWechatText(text)).then(value => digest(value)).catch(() => undefined);
-      turn.reply = { id: runId, rendered, usage, balance, expires: Date.now() + 120_000 };
+      turn.reply = { id: runId, rendered: render(text), usage, balance, expires: Date.now() + 120_000 };
     },
     async sending(owner, runId, content, queued) {
       const exact = turnKey(owner.sessionKey, runId);
@@ -82,6 +91,7 @@ export function createWorkbenchReplies(workbench, renderWechatText) {
       const reply = turn?.reply;
       if (!reply || !content || turn.owner.savedAt !== owner.savedAt || reply.expires <= Date.now()) return;
       if (await reply.rendered !== digest(content) || pending.get(key)?.reply !== reply) return;
+      turn.reported = undefined;
       pending.delete(key);
       // Queued sendText emits its own Tencent receipt without a run ID.
       const id = receipt(owner.accountId, owner.fromUserId, queued ? undefined : runId, content);

@@ -20,7 +20,7 @@ export async function sendWechatPayload(send, cfg, owner, payload, signal, runId
 // Tencent waits for dispatch to settle before polling again. Never keep its
 // dispatcher, adoption handle or abort signal past that point. The SDK owns
 // the quiet window and serializes fresh dispatches for the same conversation.
-export function createWechatIntake({ runtime, send, report, startTyping, prepareResult, checkQuota }) {
+export function createWechatIntake({ runtime, send, report, startTyping, prepareResult, deliverOriginals, checkQuota }) {
   if (!runtime?.debounce?.createInboundDebouncer || !runtime.reply?.dispatchReplyWithBufferedBlockDispatcher || !send) return;
   const open = new Map();
   const admitted = new Map();
@@ -33,7 +33,13 @@ export function createWechatIntake({ runtime, send, report, startTyping, prepare
     buildKey: item => item.owner.sessionKey,
     canAppend: (item, pending) => pending[0].lane === item.lane,
     onFlush: (items, createFlush) => createFlush({ dispatch: () => flush(items) }),
-    onError: () => logException(report, 'wechat-intake', 'WeChat batch dispatch failed'),
+    onError: (error, items) => {
+      // A failed SDK admission can skip flush() and its finally block.
+      for (const item of items ?? []) tasks.discard(item.job);
+      const receipt = items?.some(item => item.job);
+      logException(report, receipt ? 'wechat-task' : 'wechat-intake',
+        receipt ? 'WeChat result admission failed' + (error?.name === 'AbortError' ? ' (aborted)' : '') : 'WeChat batch dispatch failed');
+    },
   });
 
   function joining(owner, sessionId) {
@@ -113,9 +119,45 @@ export function createWechatIntake({ runtime, send, report, startTyping, prepare
       lane.typing = undefined;
       if (open.get(key) === lane) open.delete(key);
     };
-    let visible = false, dispatched = false, turn;
+    let visible = false, dispatched = false, turn, track;
+    // Direct results use the same owner checks and outbound hooks as a
+    // normal reply. Each file gets a fresh check after its download.
+    async function submit(payload) {
+      const { cfg } = await verify();
+      signal.throwIfAborted();
+      const id = randomUUID();
+      if (payload.text) track?.(id, payload.text);
+      visible = true;
+      await sendWechatPayload(send, cfg, owner, payload, signal, id);
+    }
+    async function material(output, batches) {
+      await verify();
+      signal.throwIfAborted();
+      return prepareResult({ ...output, owner, sessionId: items[0].sessionId, batches, signal });
+    }
+    async function relay(output) {
+      const batches = new Map();
+      const result = await material(output, batches);
+      const text = result.sourceText || result.reply;
+      const media = batches.get(result.batch);
+      if (text) await submit({ text });
+      if (media?.length) {
+        const receipt = await deliverOriginals(media, verify, submit, signal);
+        if (receipt.mediaNotice) await submit({ text: receipt.mediaNotice });
+        else if (!text) await submit({ text: '已发出 ' + receipt.mediaSubmitted + ' 个附件。' });
+      } else if (!text) {
+        await submit({ text: output.delivery === 'text' ? '这次没有返回正文。' : '这次没有可直接发送的内容。' });
+      }
+    }
     try {
       signal.throwIfAborted();
+      // Already authorized work needs no new inference. Preserve any usage
+      // that was not yet sent because an intervening message yielded the chat.
+      if (completion && completion.delivery !== 'compose') {
+        track = items[0].track;
+        await relay(completion);
+        return;
+      }
       const text = completion ? '' : [lane.previous?.text, ...items.filter(i => !i.uploads.waiting)
         .map(i => i.source.agentText ?? i.source.Body)].filter(Boolean).join('\n');
       const source = items.at(-1).source ?? { Timestamp: Date.now(), MessageSidFull: sid };
@@ -134,15 +176,7 @@ export function createWechatIntake({ runtime, send, report, startTyping, prepare
       // Tencent can clear the indicator when a supplement arrives.
       if (lane.typing) lane.typing.resume();
       else lane.typing = startTyping?.(owner, verify);
-      // Index an already completed job in its owner's inbox even if a new
-      // generation is no longer affordable. No model or provider is invoked.
-      const material = completion && (async batches => {
-        await verify();
-        signal.throwIfAborted();
-        return prepareResult({ ...completion, owner, sessionId: items[0].sessionId, batches, signal });
-      });
-      // Check the final batch, not each input or the SDK's re-entry. Detached
-      // results also start a fresh model run and must pass the same check.
+      // Only an explicitly requested composition needs fresh model credit.
       if (checkQuota) {
         const notice = await checkQuota(owner, verify, signal, completion || lane.previous ? undefined : text,
           completion ? undefined : ctx);
@@ -156,7 +190,7 @@ export function createWechatIntake({ runtime, send, report, startTyping, prepare
           for (const item of batch) item.pending = true;
           lane.previous = undefined;
           if (completion) {
-            await material(new Map());
+            await material(completion, new Map());
             await verify();
             signal.throwIfAborted();
             notice.text = '之前的委托已返回，暂时没法整理。' + notice.text;
@@ -173,7 +207,7 @@ export function createWechatIntake({ runtime, send, report, startTyping, prepare
       signal.throwIfAborted();
       turn = tasks.begin(items[0], runId, () => open.get(key) !== lane || lane.queued > 0);
       if (completion) {
-        const result = await material(turn.batches);
+        const result = await material(completion, turn.batches);
         await verify();
         signal.throwIfAborted();
         ctx.Body = '原委托：' + (completion.request || completion.query) + '\n数字人回执：' + JSON.stringify(result);
@@ -181,7 +215,7 @@ export function createWechatIntake({ runtime, send, report, startTyping, prepare
       } else if (turn.busy) {
         (ctx.ChannelPromptContext ??= []).push('之前有数字人委托尚未返回。问进度就说明还在等待，结果会另行回复。新需求单独处理，不要重做旧任务。');
       }
-      begin?.(Boolean(lane.previous));
+      turn.track = track = begin?.(Boolean(lane.previous));
       if (!completion) lane.previous = { text, batch };
       admitted.set(sid, lane.scope);
       dispatched = true;
@@ -209,7 +243,8 @@ export function createWechatIntake({ runtime, send, report, startTyping, prepare
             // real errors and warnings about possible tool side effects.
             const missing = payload.isStatusNotice && superseded &&
               payload.text === 'No answer was returned. Ask again if you still need one.';
-            if (turn.signal.aborted || plain && (payload.isError ? missing : info.kind !== 'final' || payload.isStatusNotice ||
+            const terminal = !turn.compose && (turn.direct.length || turn.status);
+            if (turn.signal.aborted || terminal || plain && (payload.isError ? missing : info.kind !== 'final' || payload.isStatusNotice ||
                 payload.isCommentary || payload.isReasoning || superseded)) {
               return { visibleReplySent: false, suppression: { reason: 'channel_transform' } };
             }
@@ -223,6 +258,22 @@ export function createWechatIntake({ runtime, send, report, startTyping, prepare
           },
         },
       });
+      if (!turn.signal.aborted && (turn.direct.length || turn.status)) {
+        const announce = !turn.deferred || (turn.announce && open.get(key) === lane);
+        lane.previous = undefined;
+        finish();
+        for (const output of turn.direct) {
+          try { await relay(output); }
+          catch {
+            signal.throwIfAborted();
+            await verify();
+            logException(report, 'wechat-task', 'Direct result delivery unconfirmed');
+          }
+        }
+        if (!visible && !turn.direct.length && announce) {
+          await submit({ text: turn.status === 'received' ? '结果已返回，正在发送。' : '还在处理，结果一到就发你。' });
+        }
+      }
     } catch {
       if (!signal.aborted && !turn?.signal.aborted) logException(report, 'wechat-intake', visible ? 'Unconfirmed WeChat delivery' :
         dispatched ? 'WeChat batch dispatch failed' : 'WeChat batch preparation failed');

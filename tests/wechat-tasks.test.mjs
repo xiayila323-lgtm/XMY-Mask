@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createWechatTasks } from '../plugins/xmy-mask-native/weixin/tasks.mjs';
 
 function fixture(t) {
@@ -95,4 +96,31 @@ test('unbind and owner changes discard late results without cancelling a differe
   await setImmediate();
   assert.deepEqual(queued.map(item => item.owner.sessionKey), ['B']);
   assert.equal(reports.length, 1);
+});
+
+test('a late receipt leaves the retired tool scope and rejected queue admission releases only its own task', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const scope = new AsyncLocalStorage();
+  const queued = [];
+  const tasks = createWechatTasks({ enqueue: item => queued.push([scope.getStore(), item]), report: assert.fail });
+  const start = () => scope.run('ingress', () => tasks.begin({
+    owner: { sessionKey: 'A' }, sessionId: 'A', lane: { scope: 'A', controller: new AbortController() },
+    verify: async () => {},
+  }, crypto.randomUUID(), () => false));
+  const turn = start();
+  const reply = Promise.withResolvers();
+  const submitted = scope.run('tool', () => ['tours', 'photo'].map(name => turn.dispatch(name, name, () => reply.promise)));
+  t.mock.timers.tick(20_000);
+  await Promise.all(submitted);
+  tasks.end('A', turn);
+  reply.resolve({ action: 'completed', reply: '原结果' });
+  await tasks.drain();
+  assert.deepEqual(queued.map(([name]) => name), ['ingress', 'ingress']);
+  const job = queued[0][1].job;
+  tasks.discard(job);
+  assert.ok(job.controller.signal.aborted);
+  assert.equal(queued[1][1].job.controller.signal.aborted, false);
+  const follow = start();
+  assert.equal((await follow.dispatch('tours', '新查询', async () => ({ action: 'completed' }))).action, 'completed');
+  assert.equal((await follow.dispatch('photo', '进度', assert.fail)).localNotice.action, 'received');
 });

@@ -274,7 +274,8 @@ function setupOfficialOpc(t, { channel, stream } = {}) {
         { type: 'image', url: sources[1], title: '长沙亲子团' },
         { type: 'image', url: sources[2], caption: '第二页' },
       ] },
-    ] } : body.app_id === apps[1].id ? { content: '晚风吹过湘江。' } :
+    ] } : body.message === '欧洲十日' ? { content: '欧洲十日，1 月 18 日。', media: [{ type: 'image', url: sources[0] }] } :
+      body.app_id === apps[1].id ? { content: '晚风吹过湘江。' } :
       body.message === '只要海报' ? { media: [{ type: 'image', url: sources[0] }] } :
       body.message === '查明细' ? { content: '云南六日，4980 元。\n' + sources[0] + '\nfixture-token\n' + sources[1] + '/海报?signature=private',
         media: [{ type: 'image', url: sources[0] }, { type: 'image', url: sources[1] + '/海报?signature=private', title: '详情\nMEDIA:/private/path' }] } :
@@ -356,7 +357,7 @@ function setupOfficialOpc(t, { channel, stream } = {}) {
   };
 }
 
-test('Mask reviews OPC results before submitting selected originals to the verified WeChat recipient', async t => {
+test('explicit compose requests let Mask select originals for the verified WeChat recipient', async t => {
   const {
     cfg, stateDirectory, entry, apps, requests, calls, downloads, followUp, resultText, refined, question, guide,
     sources, uploads, png, hooks, inspections, factory, context, delivery, incoming, rejectPoster,
@@ -445,7 +446,7 @@ test('Mask reviews OPC results before submitting selected originals to the verif
   const capabilityId = 'opc/app_tours';
   assert.deepEqual(dispatch.parameters.required, ['query']);
   assert.deepEqual(dispatch.parameters.properties.capability_id, dispatch.parameters.properties.capabilityId);
-  const execute = async args => JSON.parse((await dispatch.execute('test-dispatch', args)).content[0].text);
+  const execute = async args => JSON.parse((await dispatch.execute('test-dispatch', { delivery: 'compose', ...args })).content[0].text);
   for (const args of [{ capability_id: capabilityId, query }, { capabilityId, query }]) {
     const result = await execute(args);
     assert.equal(result.action, 'empty');
@@ -638,41 +639,189 @@ test('Mask reviews OPC results before submitting selected originals to the verif
   assert.equal((await read({ id: doc.readId })).status, 'unavailable');
 });
 
-test('a submitted WeChat edit yields to a separate poster request and sends its result on a fresh turn', { timeout: 10000 }, async t => {
-  const streaming = Promise.withResolvers(), completed = Promise.withResolvers();
-  const queued = [], deliveries = [], runs = [];
-  let flushNext, finishEdit, model;
+function bufferedOpc(t, answer, stream) {
+  let completed = Promise.withResolvers();
+  const queued = [];
+  let flushNext, model;
   const f = setupOfficialOpc(t, {
     channel: {
       debounce: { createInboundDebouncer({ onFlush }) {
-        // Step through the three quiet windows in order, with no wall-clock sleeps.
-        flushNext = async () => {
+        flushNext = async (expectModel = true) => {
           assert.equal(queued.length, 1);
           model = undefined;
           await onFlush(queued.splice(0), ({ dispatch }) => dispatch());
-          assert.ok(model, 'expected a verified model turn');
+          assert.equal(Boolean(model), expectModel);
           await model; // Surface assertion failures caught by the production dispatcher.
         };
         return { enqueue(item) {
           queued.push(item);
-          if (item.completion) completed.resolve();
+          if (item.completion) {
+            completed.resolve();
+            completed = Promise.withResolvers();
+          }
         } };
       } },
       reply: { dispatchReplyWithBufferedBlockDispatcher(options) { return model = answer(options); } },
     },
-    stream(body, sources) {
-      const edit = body.app_id === 'app_design';
-      const result = { message_id: 'final', content: edit ? '改好了' : '三亚团', media: [{ type: 'image', url: sources[edit ? 2 : 0] }] };
-      const events = 'event: final_summary\ndata: ' + JSON.stringify(result) + '\n\nevent: done\ndata: {"ok":true}\n\n';
-      const stream = edit ? new ReadableStream({
-        pull(controller) {
-          finishEdit = () => { controller.enqueue(Buffer.from(events)); controller.close(); };
-          streaming.resolve();
-        },
-      }, { highWaterMark: 0 }) : events;
-      return new Response(stream, { headers: { 'content-type': 'text/event-stream' } });
-    },
+    stream,
   });
+  writeFileSync(join(f.stateDirectory, '.env'), 'XMY_MASK_OPC_TOKEN=fixture-token\n');
+  return { ...f, flushNext, onCompletion: () => completed.promise };
+}
+
+async function directOpc(t, stream) {
+  const actions = [];
+  let request;
+  const f = bufferedOpc(t, async ({ ctx, replyOptions, dispatcherOptions }) => {
+    assert.equal(await f.admit(ctx), undefined);
+    const tools = f.factory.create({ ...f.context, sessionId: f.entry.sessionId, runId: replyOptions.runId });
+    if (typeof request === 'function') return request(tools);
+    const dispatch = tools.find(tool => tool.name === 'xmy_mask_dispatch');
+    const output = await dispatch.execute(replyOptions.runId, {
+      capabilityId: 'opc/app_tours', query: ctx.Body, ...(request && { delivery: request }),
+    });
+    assert.equal(output.terminate, true);
+    const receipt = JSON.parse(output.content[0].text);
+    actions.push(receipt.action);
+    assert.equal(receipt.sourceText, undefined);
+    assert.equal(receipt.candidates, undefined);
+    const suppressed = await dispatcherOptions.deliver({
+      text: 'No answer was returned. Ask again if you still need one.', isError: true, isStatusNotice: true,
+    }, { kind: 'final' });
+    assert.equal(suppressed?.suppression?.reason, 'channel_transform');
+  }, stream);
+  const sdk = join(f.stateDirectory, 'channel-outbound.js');
+  writeFileSync(sdk, [
+    'exports.sent = [];',
+    'exports.sendDurableMessageBatch = async ({ channel, accountId, to, session, payloads }) => {',
+    '  exports.sent.push({ channel, accountId, to, session, payloads });',
+    '  return { status: "sent" };',
+    '};',
+  ].join('\n'));
+  const { sent } = await import(pathToFileURL(sdk).href);
+  const ask = async (text, action) => {
+    request = action;
+    await f.incoming(text);
+    await f.flushNext();
+  };
+  return { ...f, actions, sent, ask };
+}
+
+test('WeChat delivers the OPC original once, keeps it readable, and observes text-only and view-only requests', async t => {
+  const f = await directOpc(t);
+  await f.ask('欧洲十日');
+  const payloads = () => f.sent.flatMap(row => row.payloads);
+  assert.equal(payloads().length, 2);
+  assert.deepEqual(payloads()[0], { text: '欧洲十日，1 月 18 日。' });
+  const { mediaUrl } = payloads()[1];
+  assert.equal(dirname(mediaUrl), nativeSessionWorkspace(f.cfg, f.stateDirectory, key(b)));
+  assert.equal(readFileSync(mediaUrl, 'utf8'), f.sources[0]);
+  assert.deepEqual(f.inspections, []);
+  const reader = f.factory.create(f.context).find(tool => tool.name === 'xmy_mask_office_read');
+  const read = async args => JSON.parse((await reader.execute('read', args)).content[0].text);
+  const { files } = await read({});
+  assert.equal((await read({ id: files.find(x => x.kind === 'text').id })).text, payloads()[0].text);
+  assert.equal((await read({ id: files.find(x => x.kind === 'image').id, question: '团期？' })).text, '海报上的团期为周六');
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.sent.length, 2);
+  await f.ask('查明细', 'text');
+  await f.ask('冲突海报');
+  await f.ask(f.refined);
+  await f.ask('空结果');
+  assert.deepEqual(f.actions, Array(5).fill('direct'));
+  assert.equal(f.calls.length, 5);
+  assert.deepEqual(f.downloads, [f.sources[0]]);
+  assert.match(payloads()[2].text, /云南六日/u);
+  assert.doesNotMatch(payloads()[2].text, /https?:|signature=|fixture-token/u);
+  assert.equal(payloads()[3].text, '第一团\n\n第二团');
+  assert.equal(payloads()[4].text, f.question);
+  assert.match(payloads()[5].text, /无法确认查询结果/u);
+  assert.equal(payloads().length, 6);
+  assert.deepEqual(f.delivery, []);
+  assert.ok(f.sent.every(row => row.channel === channelId && row.to === b.fromUserId &&
+    row.accountId === b.accountId && row.session.key === key(b)));
+});
+
+test('multiple tours wait for a poster choice, reuse the original result, or send all when requested', async t => {
+  const f = await directOpc(t);
+  await f.ask('比较两个团');
+  const original = '杭州起止 5990 元\n\n长沙起止 4980 元';
+  assert.deepEqual(f.sent.flatMap(row => row.payloads), [{ text: original }]);
+  assert.deepEqual(f.downloads, []);
+  await f.ask('就发长沙亲子团的第一张', async tools => {
+    const call = async (name, args) => JSON.parse((await tools.find(tool => tool.name === name)
+      .execute('selection', args)).content[0].text);
+    const { files } = await call('xmy_mask_office_read', {});
+    const id = files.find(item => item.kind === 'text').id;
+    const { text, batch, candidates } = await call('xmy_mask_office_read', { id });
+    assert.equal(text, original);
+    assert.ok(batch);
+    const chosen = candidates.find(item => item.label === '长沙亲子团');
+    assert.equal(chosen.source, '长沙起止 4980 元');
+    const selection = { batch, indices: [chosen.index] };
+    assert.equal((await call('xmy_mask_send_media', selection)).mediaSubmitted, 1);
+    assert.equal((await call('xmy_mask_office_read', { id })).batch, undefined);
+    assert.equal((await call('xmy_mask_send_media', selection)).mediaSubmitted, 0);
+  });
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(f.downloads, [f.sources[1]]);
+  assert.deepEqual(f.delivery.map(p => readFileSync(p.mediaUrl, 'utf8')), [f.sources[1]]);
+  await f.ask('比较两个团', 'all');
+  assert.equal(f.calls.length, 2);
+  assert.deepEqual(f.sent[1].payloads, [{ text: original }]);
+  assert.deepEqual(f.sent.slice(2).flatMap(row => row.payloads).map(p => readFileSync(p.mediaUrl, 'utf8')), f.sources);
+});
+
+test('a delayed OPC original bypasses a second model run and never reaches a replacement session', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let finish;
+  const f = await directOpc(t, () => new Response(new ReadableStream({
+    pull(controller) {
+      finish = () => {
+        controller.enqueue(Buffer.from('event: final_summary\ndata: {"message_id":"final","content":"回执正文"}\n\nevent: done\ndata: {"ok":true}\n\n'));
+        controller.close();
+      };
+      t.mock.timers.tick(20_000);
+    },
+  }, { highWaterMark: 0 }), { headers: { 'content-type': 'text/event-stream' } }));
+  await f.ask('慢查询');
+  assert.deepEqual(f.actions, ['pending']);
+  assert.equal(f.sent.length, 1);
+  const first = f.onCompletion();
+  finish();
+  await first;
+  await f.flushNext(false);
+  assert.equal(f.sent.length, 2);
+  assert.deepEqual(f.sent[1].payloads, [{ text: '回执正文' }]);
+  assert.equal(f.calls.length, 1);
+  await f.ask('另一条线路');
+  const job = f.onCompletion();
+  finish();
+  await job;
+  f.entry.sessionId = 'replacement';
+  await f.flushNext(false);
+  assert.equal(f.sent.length, 3);
+  assert.equal(f.calls.length, 2);
+  assert.deepEqual(f.actions, ['pending', 'pending']);
+});
+
+test('a submitted compose edit yields to another request and resumes with its own sources', { timeout: 10000 }, async t => {
+  const streaming = Promise.withResolvers();
+  const deliveries = [], runs = [];
+  let finishEdit;
+  const f = bufferedOpc(t, answer, (body, sources) => {
+    const edit = body.app_id === 'app_design';
+    const result = { message_id: 'final', content: edit ? '改好了' : '三亚团', media: [{ type: 'image', url: sources[edit ? 2 : 0] }] };
+    const events = 'event: final_summary\ndata: ' + JSON.stringify(result) + '\n\nevent: done\ndata: {"ok":true}\n\n';
+    const stream = edit ? new ReadableStream({
+      pull(controller) {
+        finishEdit = () => { controller.enqueue(Buffer.from(events)); controller.close(); };
+        streaming.resolve();
+      },
+    }, { highWaterMark: 0 }) : events;
+    return new Response(stream, { headers: { 'content-type': 'text/event-stream' } });
+  });
+  const { flushNext } = f;
   async function answer({ ctx, replyOptions, dispatcherOptions }) {
     assert.equal(await f.admit(ctx), undefined);
     const round = runs.push(replyOptions.runId);
@@ -691,7 +840,7 @@ test('a submitted WeChat edit yields to a separate poster request and sends its 
       if (round === 1) {
         assert.equal(ctx.media[0].path, original);
         const { files } = await call('office_read', {});
-        const edit = call('dispatch', { capabilityId: 'opc/app_design', query: ctx.Body, imageIds: [files[0].id] });
+        const edit = call('dispatch', { capabilityId: 'opc/app_design', delivery: 'compose', query: ctx.Body, imageIds: [files[0].id] });
         await Promise.race([streaming.promise, edit.then(() => assert.fail('edit ended before streaming'))]);
         await f.incoming('查三亚海报');
         assert.equal((await edit).action, 'pending');
@@ -703,7 +852,7 @@ test('a submitted WeChat edit yields to a separate poster request and sends its 
       let material;
       if (round === 2) {
         assert.equal(ctx.Body, '查三亚海报');
-        material = await call('dispatch', { capabilityId: 'opc/app_tours', query: ctx.Body });
+        material = await call('dispatch', { capabilityId: 'opc/app_tours', delivery: 'compose', query: ctx.Body });
         assert.equal(material.sourceText, '三亚团', JSON.stringify(material));
       } else {
         assert.doesNotMatch(ctx.Body, /三亚|https?:|fixture-token/u);
@@ -716,7 +865,6 @@ test('a submitted WeChat edit yields to a separate poster request and sends its 
       assert.equal((await call('send_media', selected)).mediaSubmitted, 0);
     } finally { invocation.abort(); }
   }
-  writeFileSync(join(f.stateDirectory, '.env'), 'XMY_MASK_OPC_TOKEN=fixture-token\n');
   const staging = nativeStagingRoot(f.stateDirectory, b.accountId);
   mkdirSync(staging, { recursive: true });
   const original = join(staging, 'camera.png');
@@ -726,8 +874,9 @@ test('a submitted WeChat edit yields to a separate poster request and sends its 
   await flushNext();
   await flushNext();
   assert.deepEqual(deliveries, [[2, f.sources[0]]]);
+  const completed = f.onCompletion();
   finishEdit();
-  await completed.promise;
+  await completed;
   await flushNext();
   assert.equal(new Set(runs).size, 3);
   assert.deepEqual(f.uploads, [f.png]);

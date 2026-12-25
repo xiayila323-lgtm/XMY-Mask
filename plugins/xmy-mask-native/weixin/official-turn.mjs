@@ -79,6 +79,7 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
   const inbox = createOfficeInbox(stateDirectory, pluginDir, vision);
   const intake = createWechatIntake({ runtime, send, report,
     checkQuota: workbench?.quota && checkQuota,
+    deliverOriginals,
     prepareResult: ({ owner, sessionId, ...options }) =>
       opc.material(options, data => inbox.rememberResult(owner, sessionId, data)),
     startTyping: createWechatTyping({ stockPackage, stateDirectory, report }) });
@@ -151,7 +152,8 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
       },
     });
     return [writer, inbox.reader(owner, access, (item, signal) =>
-      stageOpc(item, access, () => { signal?.throwIfAborted(); assertCurrent(); }, signal))];
+      stageOpc(item, access, () => { signal?.throwIfAborted(); assertCurrent(); }, signal),
+      sessionId => intake?.turnFor(owner, sessionId, context.runId))];
   }
 
   function prepareImages(ids, owner, context, assertCurrent, signal, taskAccess) {
@@ -176,8 +178,7 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     }
   }
 
-  // A read and a send can race. Both use the same verified original, but only
-  // deliverOpcMedia has the live delivery handle and may submit it to WeChat.
+  // Reads and deliveries share the same verified original.
   async function stageOpc(item, access, check, signal) {
     let phase = 'verify';
     try {
@@ -216,22 +217,26 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     }
   }
 
-  // Mask writes the final answer. Only original files use the live WeChat delivery handle.
   async function deliverOpcMedia(media, owner, context, assertCurrent, signal) {
+    if (!media.length) return {};
+    if (!opc || !trustedDelivery(owner, context)) {
+      return { mediaAvailable: media.length, mediaSubmitted: 0, mediaNotice: '附件无法从当前会话提交。' };
+    }
+    return deliverOriginals(media, workspaceAccess(owner, context, assertCurrent),
+      payload => context.delivery.send(payload), signal, assertCurrent);
+  }
+
+  async function deliverOriginals(media, access, submit, signal, assertCurrent) {
     const mediaAvailable = media.length;
-    if (!mediaAvailable) return {};
-    const unavailable = { mediaAvailable, mediaSubmitted: 0, mediaNotice: '附件无法从当前会话提交。' };
-    if (!opc || !trustedDelivery(owner, context)) return unavailable;
     let mediaSubmitted = 0;
 
     function check() {
       signal?.throwIfAborted();
-      assertCurrent();
+      assertCurrent?.();
     }
 
     try {
       check();
-      const access = workspaceAccess(owner, context, assertCurrent);
       await access(true);
       check();
       let unreadable = 0;
@@ -252,7 +257,7 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
           check();
           if (!mediaUrl) { unreadable++; continue; }
           try {
-            await context.delivery.send({ mediaUrl });
+            await submit({ mediaUrl });
             mediaSubmitted++;
           } catch (error) {
             check();

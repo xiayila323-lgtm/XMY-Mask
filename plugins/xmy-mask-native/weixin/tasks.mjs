@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 // The SDK owns the chat turn. Once submitted, an OPC stream can finish
 // independently. Only a fresh, verified turn may deliver a late result.
 const notice = (action, reply) => ({ localNotice: { action, reply } });
@@ -12,6 +14,9 @@ export function createWechatTasks({ enqueue, report }) {
     const { owner, sessionId, lane, verify, completion } = item;
     const key = owner.sessionKey;
     const sent = new Set();
+    // Capture the ingress context before OpenClaw opens its shorter-lived
+    // model/tool scope. A detached stream can outlive that scope.
+    const schedule = AsyncLocalStorage.bind(enqueue);
     // This draft can be cancelled without cancelling the next flush of the same lane.
     const draft = new AbortController();
     const turn = {
@@ -19,14 +24,15 @@ export function createWechatTasks({ enqueue, report }) {
       signal: AbortSignal.any([lane.controller.signal, draft.signal]),
       deferred: false, answered: false, announce: false,
       busy: [...jobs].some(job => job.scope === lane.scope),
-      async dispatch(capabilityId, query, invoke, signal) {
+      direct: [],
+      async dispatch(capabilityId, query, invoke, signal, delivery = 'direct') {
         signal?.throwIfAborted();
         lane.controller.signal.throwIfAborted();
         if (completion) return notice('result_only', '本轮只交付已返回的结果，不再次委托。');
         if (sent.has(capabilityId)) return notice('already_submitted', '这项委托已提交过，请依据已有结果回复。未确认结果也不要自动重派。');
         const prior = [...jobs].find(j => j.scope === lane.scope && j.capabilityId === capabilityId);
         if (prior) return prior.queued
-          ? notice('received', '回执已收到，正在核对，稍后单独回复。不要再次提交。') : waiting();
+          ? notice('received', '回执已到，等待发送。不要再次提交。') : waiting();
         if (!lane.sealed && lane.queued) {
           draft.abort();
           return notice('superseded', '补充已合并，旧草稿未提交。结束本轮，不再调用工具。');
@@ -77,15 +83,14 @@ export function createWechatTasks({ enqueue, report }) {
             return result;
           }
 
-          // The queue receives no old tool or delivery handle and rechecks
-          // the workspace before preparing the model-visible material.
+          // Never take an old tool or delivery handle into a new flush.
           await verify();
           controller.signal.throwIfAborted();
           job.queued = true;
           try {
-            await enqueue({ owner, sessionId, verify, begin: item.begin,
+            await schedule({ owner, sessionId, verify, begin: item.begin, track: turn.track,
               lane: { scope: lane.scope, controller, sealed: true, queued: 1 },
-              completion: { capabilityId, query, request, result }, job });
+              completion: { capabilityId, query, request, result, delivery }, job });
           } catch (error) {
             jobs.delete(job);
             throw error;
@@ -105,6 +110,9 @@ export function createWechatTasks({ enqueue, report }) {
     end(key, turn, job) {
       if (job) jobs.delete(job);
       if (active.get(key) === turn) active.delete(key);
+    },
+    discard(job) {
+      if (job && jobs.delete(job)) job.controller.abort();
     },
     get(key) { return active.get(key); },
     interrupt(scope) {

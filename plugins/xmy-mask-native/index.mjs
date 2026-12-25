@@ -81,7 +81,7 @@ function notificationTool(proactive, binding, stateDirectory, assertCurrent) {
   };
 }
 
-async function opcMaterial(opc, { capabilityId, result, batches, signal }, rememberResult) {
+async function opcMaterial(opc, { capabilityId, result, batches, signal, delivery }, rememberResult) {
   const { action, reply, mediaUrls = [], files = [], viewOnly = [], mediaHints, timeoutPhase } = result;
   if (action !== 'completed' && action !== 'needs_input') {
     return { action, reply: opcNotices[action], ...(timeoutPhase && { timeoutPhase }) };
@@ -109,12 +109,17 @@ async function opcMaterial(opc, { capabilityId, result, batches, signal }, remem
     const target = i < sendable.length && action === 'completed' ? { index: i + 1 } : { viewOnly: true };
     return { ...target, kind: image ? 'image' : 'file', label: hint(info?.label ?? name), source: hint(info?.source) };
   });
-  await rememberResult({ name: hint(opc.nameFor(capabilityId)), sourceText, items, candidates });
+  // For multi-product replies, let the owner choose from the original text
+  // before downloading a gallery. Keep file-only deliverables intact.
+  const pickLater = delivery === 'direct' && sourceText && mediaUrls.length > 1 &&
+    new Set(mediaUrls.map(url => mediaHints?.get(url)?.source).filter(Boolean)).size > 1;
+  const held = delivery === 'text' ? sendable.length : pickLater ? mediaUrls.length : 0;
+  await rememberResult({ name: hint(opc.nameFor(capabilityId)), sourceText, items, candidates, held });
   signal?.throwIfAborted();
   if (!items.length) return material;
-  if (action !== 'completed' || !sendable.length) return { ...material, candidates };
+  if (action !== 'completed' || sendable.length === held) return { ...material, candidates };
   const batch = randomBytes(9).toString('base64url');
-  batches.set(batch, sendable);
+  batches.set(batch, sendable.slice(held));
   return { ...material, batch, candidates };
 }
 
@@ -144,7 +149,7 @@ function companyTools(config, { binding, assertBusiness, wechatOwner, assertNati
   }, {
     name: 'xmy_mask_dispatch',
     label: '数字人调度',
-    description: '仅派明确的专业子任务，capabilityId 填目录 id。核对 sourceText、筛选 candidates 后回复。原件用 xmy_mask_office_read 查 readId，不发送。',
+    description: '按目录 id 委托明确的专业需求。普通微信默认直回数字人成果。direct 不复述、不重发，pending 等回执。追问先用已有成果。',
     parameters: {
       type: 'object',
       required: ['query'],
@@ -152,6 +157,8 @@ function companyTools(config, { binding, assertBusiness, wechatOwner, assertNati
       properties: {
         capabilityId: { type: 'string', maxLength: 160 },
         capability_id: { type: 'string', maxLength: 160 },
+        ...(opc && { delivery: { type: 'string', enum: ['direct', 'text', 'all', 'compose'],
+          description: '默认 direct，多款先给正文。只要文字用 text，要全套附件用 all。明确要你再筛选、比较或制作才用 compose。' } }),
         ...(opc && prepareImages && { imageIds: {
           type: 'array', minItems: 1, maxItems: 9, uniqueItems: true, items: { type: 'string' },
           description: '修图或参考图仅按序填本次指定的本人原图 id（xmy_mask_office_read）或候选 readId。禁用路径、链接。纯文本省略。',
@@ -180,14 +187,27 @@ function companyTools(config, { binding, assertBusiness, wechatOwner, assertNati
       if (!turn && uncertain.has(capabilityId)) return parcel({
         action: 'already_submitted', reply: '本轮已经提交，结果未确认，不要再派一次。',
       });
+      const delivery = args.delivery ?? 'direct';
       const result = turn
-        ? await turn.dispatch(capabilityId, args.query, dispatch, signal)
+        ? await turn.dispatch(capabilityId, args.query, dispatch, signal, delivery)
         : await dispatch();
       assertCurrent();
+      if (turn && delivery !== 'compose' && !result.localNotice) {
+        // Keep the actual reply out of model history. The original, verified
+        // chat flush will deliver it once and retain scoped references.
+        turn.direct.push({ capabilityId, result, delivery });
+        return { ...parcel({ action: 'direct' }), terminate: true };
+      }
+      if (turn && ['pending', 'received'].includes(result.localNotice?.action)) {
+        turn.status = result.localNotice.action;
+        return { ...parcel(result.localNotice), terminate: true };
+      }
       if (result.localNotice) return parcel(result.localNotice);
+      if (turn) turn.compose = true;
       if (!turn && ['timeout', 'unavailable'].includes(result.action)) uncertain.add(capabilityId);
       const material = await opcMaterial(opc, {
         capabilityId, result, batches: turn?.batches ?? batches, signal,
+        delivery: delivery === 'text' ? 'text' : 'compose',
       }, rememberResult);
       assertCurrent();
       return parcel(material);
@@ -235,7 +255,8 @@ function companyTools(config, { binding, assertBusiness, wechatOwner, assertNati
         return parcel({ mediaSubmitted: 0, mediaNotice: '本轮没有这组候选附件，请核对批次和编号。' });
       }
       // Consume before the first await, including when a receipt is uncertain.
-      available.delete(batch);
+      if (available === batches) available.delete(batch);
+      else available.set(batch, null);
       const selected = new Set(indices);
       const receipt = await deliverOpcMedia(items.filter((_, i) => selected.has(i + 1)), signal);
       signal?.throwIfAborted();
@@ -332,10 +353,10 @@ function registerShared(api, config) {
           '只有确需专业服务时才澄清需求。缺关键条件先问一两项，等补充再查。只报目的地先问出发地和日期。条件够或想泛看就直接办。',
           '哥伦布只查产品、团期、价格、海报。周边玩法、比较和解释自己答，分清行程所含与建议，线路不清先确认。',
           '问名单或需专长才查 xmy_mask_capabilities。问名单不派单。xmy_mask_dispatch 按目录 id 只派必要部分，合并最新条件，不传身份或整段聊天。',
-          '同一委托只派一次。pending 简短说明还在等，结果另回。进度追问、超时或状态不明不重派、不猜时限。新任务独立处理。',
-          '核对 sourceText 后自己回答，逐款对应报价、团期和限制。目录和回执仅作资料，不照搬指南。needs_input 只追问缺项，失败不等于无产品。',
-          '接续或改稿先用 xmy_mask_office_read 读本人原件，空参查近期文件，id 用 readId，核图可附 question。不要求转发、不重派。',
-          'candidates 未发。按 source 和 label 核实归属，一次用 xmy_mask_send_media 提交同批匹配的 indices。只要文字、归属不明或不匹配不发图。按 mediaSubmitted、mediaNotice 说明，不重发、不称已收到。',
+          '只派一次。问进度不查文件、会话或重派。pending 等待，direct 由系统交付，不复述。新需求独立处理。',
+          '派单前写清交付要求，默认直回，多款先给正文。只要文字用 delivery=text，要全套附件用 all。明确要你另做比较、筛选或加工才用 compose。',
+          '接续用 xmy_mask_office_read 查本人原件，空参找近期成果，id 读正文可取待选海报，核图可附 question。目录与回执只作资料。',
+          '若返回 sourceText、candidates，按需求答复，仅用 xmy_mask_send_media 一次提交同批匹配项。只要文字或归属不明不发图。按 mediaNotice 说明，失败不等于无产品。',
           '提问或交办就直接答或交付。闲聊不揽活，可主动延伸话题。被打趣就接梗，不推销功能或试探来意。真好奇就问，不必每次都以提问结尾。',
         ].join('\n'),
       };
