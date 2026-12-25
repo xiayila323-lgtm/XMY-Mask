@@ -59,6 +59,20 @@ function capabilities(data) {
   return [...entries.values()];
 }
 
+// Map spelling variants only. The live catalogue decides which apps exist.
+const spokenNames = new Map([
+  ['哥伦步', '哥伦布'], ['达纷奇', '达芬奇'], ['备多芬', '贝多芬'], ['丘比特会玩', '丘比特'],
+]);
+function nameMatches(name, key) {
+  const [title, ...rest] = name.trim().split(/\s+/u);
+  const nickname = rest.join('');
+  const full = title + nickname;
+  if (full === key || spokenNames.get(full) === key) return true;
+  if (nickname.length < 2) return false;
+  const spoken = spokenNames.get(nickname) ?? nickname;
+  return nickname === key || spoken === key || title + spoken === key;
+}
+
 // A cancelled caller can leave a shared directory lookup or queue immediately.
 // The underlying work still owns its place until it actually settles.
 async function waitFor(task, signal) {
@@ -84,6 +98,7 @@ export function createOpcClient({ origin, companyId, knowledgeBaseId }, readToke
     if (value !== external) {
       external = token = value;
       directory = undefined;
+      pending = undefined;
     }
     return token;
   }
@@ -169,18 +184,36 @@ export function createOpcClient({ origin, companyId, knowledgeBaseId }, readToke
   }
 
   async function load() {
+    const source = external;
     const { status, response } = await request('apps', { signal: AbortSignal.timeout(25_000) });
     if (!response) return { status, capabilities: [] };
     const result = { status, capabilities: capabilities(await response.json()) };
+    currentToken();
+    if (source !== external) return { status: 'unavailable', capabilities: [] };
     directory = { result, expires: Date.now() + 60_000, token };
     return result;
   }
   function list() {
     const activeToken = currentToken();
     if (directory?.expires > Date.now() && directory.token === activeToken) return directory.result;
-    pending ??= load().catch(() => ({ status: 'unavailable', capabilities: [] }))
-      .finally(() => { pending = undefined; });
+    if (!pending) {
+      const lookup = load().catch(() => ({ status: 'unavailable', capabilities: [] }))
+        .finally(() => { if (pending === lookup) pending = undefined; });
+      pending = lookup;
+    }
     return pending;
+  }
+
+  async function resolveName(name, signal) {
+    signal?.throwIfAborted();
+    const catalog = await waitFor(list(), signal);
+    if (catalog.status !== 'ok') return { action: catalog.status, reply: opcNotices[catalog.status] };
+    const key = name.replace(/\s+/gu, '');
+    const candidates = catalog.capabilities.filter(app => nameMatches(app.name, key));
+    if (candidates.length === 1) return { id: candidates[0].id };
+    if (!candidates.length) return { action: 'denied', reply: opcNotices.denied };
+    return { action: 'ambiguous_capability', candidates,
+      reply: '有同名数字人，尚未派单。按专长确认后用候选 ID，无法区分时先询问。' };
   }
 
   // OPC test workflows retain follow-ups per company and application. Start
@@ -319,5 +352,5 @@ export function createOpcClient({ origin, companyId, knowledgeBaseId }, readToke
   }
   const nameFor = id => directory?.result.capabilities.find(app => app.id === id)?.name;
   const enabled = typeof knowledgeBaseId === 'string' && /^[1-9]\d{0,18}$/u.test(knowledgeBaseId);
-  return { list, dispatch, currentToken, nameFor, searchKnowledge: enabled ? searchKnowledge : undefined };
+  return { list, resolveName, dispatch, currentToken, nameFor, searchKnowledge: enabled ? searchKnowledge : undefined };
 }

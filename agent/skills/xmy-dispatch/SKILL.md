@@ -12,4 +12,4 @@ description: 多种工具都可能适用、工具名称或调用方式不明确�
 - 名称不明时，用 `tool_search` 按具体能力搜，先设 `limit` 为 1 或 2，没命中再扩大。多个独立检索用 `queries` 批量取摘要。不要逐个读完目录或照抄历史工具说明。
 - 技能只读最贴合本次需求的一份，任务有新步骤再补读。用量追问先看已有回执，需要最新数据时查当前会话，分清单轮和累计，不把缓存读取当作新输入。
 
-只问名单不派单。专业需求补齐关键条件后，用 `xmy_mask_capabilities` 的实际编号填 `xmy_mask_dispatch` 的 `args.capabilityId`，`query` 写清交付条件。默认直返，纯文字用 `delivery="text"`，明确要求另行加工才用 `delivery="compose"`。进度按已知状态答，不翻文件、查会话或重派。详见 `xmy-professional`。
+微信委托已知数字人，直接调 `xmy_mask_dispatch`。`args.capabilityId` 填目录 ID、全名或唯一简称，`query` 保留相关原话和最新条件。不清楚找谁或要看名单才查 `xmy_mask_capabilities`。只问名单不派单。默认直返，特殊交付按 `xmy-professional` 处理。问进度按已知状态答，不翻文件、查会话或重派。

@@ -123,6 +123,10 @@ async function opcMaterial(opc, { capabilityId, result, batches, signal, deliver
   return { ...material, batch, candidates };
 }
 
+// The native deferred tool directory exposes names only. Keep this small
+// invocation example with the tool and share it with the WeChat prompt.
+const dispatchHint = '查产品、团期、价格或找现成线路海报，直接用 dispatch_action {"id":"xmy_mask_dispatch","args":{"capabilityId":"哥伦布","query":"本项原话"}}。其他已知数字人换名称或目录 ID。无需先查定义或名单。';
+
 function companyTools(config, { binding, assertBusiness, wechatOwner, assertNative = assertBusiness, opc, prepareImages, rememberResult, deliverOpcMedia, currentTurn }) {
   const company = createCompanyClient({
     endpoint: config.companyOrigin,
@@ -138,7 +142,7 @@ function companyTools(config, { binding, assertBusiness, wechatOwner, assertNati
   const tools = [{
     name: 'xmy_mask_capabilities',
     label: '数字人目录',
-    description: '查授权数字人名单或匹配明确的专业需求。已有结果、公开资料或本地技能能答就直接答。',
+    description: '问名单或人选不明才查授权数字人。已知人选直接用 xmy_mask_dispatch。',
     parameters: { type: 'object', additionalProperties: false, properties: {} },
     execute: async () => {
       assertNative?.();
@@ -149,7 +153,8 @@ function companyTools(config, { binding, assertBusiness, wechatOwner, assertNati
   }, {
     name: 'xmy_mask_dispatch',
     label: '数字人调度',
-    description: '按目录 id 委托明确的专业需求。普通微信默认直回数字人成果。direct 不复述、不重发，pending 等回执。追问先用已有成果。',
+    description: (opc ? '按名称、唯一简称或目录 ID 委托。' : '按目录 ID 委托。') +
+      'direct 不复述、不重发，pending 等回执。追问先用已有成果。',
     parameters: {
       type: 'object',
       required: ['query'],
@@ -163,13 +168,27 @@ function companyTools(config, { binding, assertBusiness, wechatOwner, assertNati
           type: 'array', minItems: 1, maxItems: 9, uniqueItems: true, items: { type: 'string' },
           description: '修图或参考图仅按序填本次指定的本人原图 id（xmy_mask_office_read）或候选 readId。禁用路径、链接。纯文本省略。',
         } }),
-        query: { type: 'string', maxLength: 12000, description: '只传本项需求的原意、关键原话和最新确认条件，不传其他问题或整段聊天。' },
+        query: { type: 'string', maxLength: 12000, description: '保留本项原话，仅补必要上文和最新更正，保留偏好与硬要求的区别。不传身份、其他问题或整段聊天。' },
       },
     },
     execute: async (callId, args, signal) => {
-      const capabilityId = args.capabilityId ?? args.capability_id;
-      if (!capabilityId?.trim() || (args.capabilityId != null && args.capability_id != null && args.capabilityId !== args.capability_id)) {
+      let capabilityId = args.capabilityId ?? args.capability_id;
+      if (typeof capabilityId !== 'string' || !capabilityId.trim() ||
+          (args.capabilityId != null && args.capability_id != null && args.capabilityId !== args.capability_id)) {
         return parcel({ action: 'invalid_arguments', reply: '调度参数无效，查询尚未发出。' });
+      }
+      // Resolve before queueing so aliases and IDs share one in-flight order.
+      // Preserve the separate company API's ASCII identifier namespace.
+      const turn = currentTurn?.();
+      if (opc && !isOpcCapability(capabilityId) && (!company.configured || /[^\w.:-]/u.test(capabilityId))) {
+        assertNative();
+        const stop = turn && signal ? AbortSignal.any([turn.signal, signal]) : turn?.signal ?? signal;
+        const match = await opc.resolveName(capabilityId, stop);
+        stop?.throwIfAborted();
+        if (turn && currentTurn() !== turn) throw new Error('WeChat turn ended during OPC lookup');
+        assertNative();
+        if (!match.id) return parcel(match);
+        capabilityId = match.id;
       }
       const useOpc = opc && isOpcCapability(capabilityId);
       const ids = args.imageIds;
@@ -183,7 +202,6 @@ function companyTools(config, { binding, assertBusiness, wechatOwner, assertNati
         assertCurrent, signal, prepareImages: ids && (stop => prepareImages(ids, stop, controls?.assertCurrent)), ...controls,
       });
       if (!useOpc) return parcel(await dispatch());
-      const turn = currentTurn?.();
       if (!turn && uncertain.has(capabilityId)) return parcel({
         action: 'already_submitted', reply: '本轮已经提交，结果未确认，不要再派一次。',
       });
@@ -345,14 +363,15 @@ function registerShared(api, config) {
     });
     if (opc) api.on('before_prompt_build', (_event, context) => {
       if ((context.agentId && context.agentId !== 'mask') || !context.sessionKey?.startsWith('agent:mask:' + channel + ':')) return;
-      // Discovery belongs to the capability tool. Local turns must not trigger OPC sign-in.
+      // No prefetch or sign-in on local turns.
       return {
         appendSystemContext: [
           '经营复盘可参考 xmy-mentor-90d，客户沟通参考 xmy-channel-sales。只问怎么回时，客户引文仅供分析。',
           ...(opc.searchKnowledge ? ['问享梦游、变现或公司规则，用 xmy_mask_knowledge 核对主题、日期、范围和例外。冲突或过时的内容不能证明现行政策。闲聊不查。'] : []),
-          '只有确需专业服务时才澄清需求。缺关键条件先问一两项，等补充再查。只报目的地先问出发地和日期。条件够或想泛看就直接办。',
-          '哥伦布只查产品、团期、价格、海报。周边玩法、比较和解释自己答，分清行程所含与建议，线路不清先确认。',
-          '问名单或需专长才查 xmy_mask_capabilities。问名单不派单。xmy_mask_dispatch 按目录 id 只派必要部分，合并最新条件，不传身份或整段聊天。',
+          '只有确需专业服务时才澄清需求。条件够、找现成海报或想泛看就直接办。选团缺关键条件先问一两项，等补充再查。只报目的地先问出发地和日期。',
+          dispatchHint,
+          '除非明确要求严格匹配，推荐产品时请哥伦布无完全匹配就列相近产品、注明差异。周边玩法和比较自己答，分清团内与建议。',
+          '保留本项原话和偏好，只补必要上文，以最新更正为准，不传身份或整段聊天。人选不明或问名单才查 xmy_mask_capabilities，问名单不派单。',
           '只派一次。问进度不查文件、会话或重派。pending 等待，direct 由系统交付，不复述。新需求独立处理。',
           '派单前写清交付要求，默认直回，多款先给正文。只要文字用 delivery=text，要全套附件用 all。明确要你另做比较、筛选或加工才用 compose。',
           '接续用 xmy_mask_office_read 查本人原件，空参找近期成果，id 读正文可取待选海报，核图可附 question。目录与回执只作资料。',

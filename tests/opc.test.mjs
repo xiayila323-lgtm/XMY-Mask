@@ -10,6 +10,59 @@ const stream = () => new Response('event: done\ndata: {"ok":true,"answer":"完�
   { headers: { 'content-type': 'text/event-stream' } });
 const fail = status => new Response(null, { status });
 
+test('OPC names resolve only against the current virtual directory, sharing its cache and refresh', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const matches = ['旅行产品 哥伦步', '设计师 达纷奇', '资料管理师 备多芬', '活动策划师 丘比特会玩',
+    '朋友圈运营 伊莉莎圈', '朋友圈运营 伊莉莎圈', '旅游顾问 小明', '业务方案 旅游 行程'];
+  let auth = 'first', requests = 0;
+  const client = createOpcClient(server, () => auth, async url => {
+    assert.ok(url.endsWith('/apps'));
+    requests++;
+    const items = matches.map((name, i) => ({ name, id: 'v' + requests + '_' + i, is_virtual_human: true }));
+    return Response.json([...items, { name: '哥伦布', id: 'hidden', is_virtual_human: false }]);
+  });
+  const names = ['哥伦布', '设计师 达纷奇', '贝多芬', '丘比特', '小明'];
+  const results = await Promise.all(names.map(name => client.resolveName(name)));
+  assert.deepEqual(results.map(r => r.id), ['opc/v1_0', 'opc/v1_1', 'opc/v1_2', 'opc/v1_3', 'opc/v1_6']);
+  assert.equal((await client.resolveName('达芬奇')).id, 'opc/v1_1');
+  assert.equal((await client.resolveName('旅行产品 哥伦步')).id, 'opc/v1_0');
+  assert.equal((await client.resolveName('旅行产品 哥伦布')).id, 'opc/v1_0');
+  assert.equal((await client.resolveName('设计师 达芬奇')).id, 'opc/v1_1');
+  for (const name of ['朋友圈运营 伊莉莎圈', '伊莉莎圈']) {
+    const result = await client.resolveName(name);
+    assert.equal(result.action, 'ambiguous_capability');
+    assert.equal(result.candidates.length, 2);
+  }
+  for (const name of ['哥伦', '旅游', '行程', '小', '不存在']) assert.equal((await client.resolveName(name)).action, 'denied');
+  assert.equal((await client.list()).capabilities.length, matches.length);
+  assert.equal(requests, 1);
+  t.mock.timers.tick(60_001);
+  assert.equal((await client.resolveName('哥伦布')).id, 'opc/v2_0');
+  auth = 'other';
+  assert.equal((await client.resolveName('哥伦布')).id, 'opc/v3_0');
+  assert.equal(requests, 3);
+});
+
+test('a cancelled name lookup or credential change cannot reuse stale directory entries', async () => {
+  const first = Promise.withResolvers();
+  let auth = 'first';
+  const client = createOpcClient(server, () => auth, async (url, init) => {
+    assert.ok(url.endsWith('/apps'));
+    if (init.headers.Authorization === 'Bearer first') return first.promise;
+    return Response.json([{ name: '旅行产品 哥伦步', id: 'current', is_virtual_human: true }]);
+  });
+  const cancelled = new AbortController();
+  const wait = client.resolveName('哥伦布', cancelled.signal);
+  const old = client.resolveName('哥伦布');
+  cancelled.abort();
+  await assert.rejects(wait, { name: 'AbortError' });
+  auth = 'new';
+  assert.equal((await client.resolveName('哥伦布')).id, 'opc/current');
+  first.resolve(Response.json([{ name: '旅行产品 哥伦步', id: 'stale', is_virtual_human: true }]));
+  assert.equal((await old).id, undefined);
+  assert.equal((await client.resolveName('哥伦布')).id, 'opc/current');
+});
+
 test('concurrent expired OPC calls share one login, preserve identifiers and use in-memory token until rotation', async () => {
   let source = 'expired';
   const requests = [], chats = [];

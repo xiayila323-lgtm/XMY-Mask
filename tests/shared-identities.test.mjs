@@ -401,6 +401,10 @@ test('explicit compose requests let Mask select originals for the verified WeCha
     assert.doesNotMatch(data.appendSystemContext + catalog.description, /90\s*天/u);
     assert.match(data.appendSystemContext, /xmy_mask_capabilities/u);
     assert.match(data.appendSystemContext, /xmy_mask_dispatch/u);
+    assert.match(data.appendSystemContext, /dispatch_action.*xmy_mask_dispatch.*capabilityId.*query/u);
+    assert.match(data.appendSystemContext, /现成线路海报.*dispatch_action.*"capabilityId":"哥伦布"/u);
+    assert.match(data.appendSystemContext, /原话.*偏好/u);
+    assert.match(data.appendSystemContext, /严格.*相近.*差异/u);
     assert.match(data.appendSystemContext, /只有确需专业服务时才澄清需求/u);
     const chatGuidance = data.appendSystemContext.split('\n').at(-1);
     assert.match(chatGuidance, /提问或交办.*闲聊不揽活.*主动延伸话题/u);
@@ -653,7 +657,10 @@ function bufferedOpc(t, answer, stream) {
           assert.equal(Boolean(model), expectModel);
           await model; // Surface assertion failures caught by the production dispatcher.
         };
-        return { enqueue(item) {
+        return { cancelKey(key) {
+          assert.ok(queued.every(item => item.owner.sessionKey === key));
+          queued.length = 0;
+        }, enqueue(item) {
           queued.push(item);
           if (item.completion) {
             completed.resolve();
@@ -706,6 +713,74 @@ async function directOpc(t, stream) {
   };
   return { ...f, actions, sent, ask };
 }
+
+test('WeChat dispatch by name needs no model lookup, preserves the selected wording and reuses the authorized ID', async t => {
+  const answer = '活力新马可接待5人，只有6天，未配海景房。';
+  const f = await directOpc(t, () => new Response('event: done\ndata: ' + JSON.stringify({ ok: true, answer }) + '\n\n',
+    { headers: { 'content-type': 'text/event-stream' } }));
+  const raw = '5个人，长沙，一月份，10天，想住海景房';
+  const query = '最近想去马来\n' + raw + '\n没有完全匹配的可以列相近产品，注明差异。';
+  f.apps[0].name = '旅行产品 哥伦步';
+  await f.ask(raw, async tools => {
+    const dispatch = tools.find(tool => tool.name === 'xmy_mask_dispatch');
+    const output = await dispatch.execute('trip', { capabilityId: '哥伦布', query });
+    assert.equal(output.terminate, true);
+    assert.deepEqual(JSON.parse(output.content[0].text), { action: 'direct' });
+    const duplicate = await dispatch.execute('again', { capabilityId: 'opc/app_tours', query });
+    assert.equal(JSON.parse(duplicate.content[0].text).action, 'already_submitted');
+  });
+  assert.deepEqual(f.requests, ['/api/v1/studio/apps', '/api/v1/studio/chat/stream']);
+  assert.deepEqual(f.calls, [{ app_id: f.apps[0].id, message: query }]);
+  assert.deepEqual(f.sent.flatMap(row => row.payloads), [{ text: answer }]);
+  const strict = '只要10天且有海景房的，其他都不要';
+  await f.ask(strict, async tools => {
+    const dispatch = tools.find(tool => tool.name === 'xmy_mask_dispatch');
+    await dispatch.execute('strict', { capability_id: '旅行产品 哥伦步', query: strict });
+  });
+  assert.deepEqual(f.calls[1], { app_id: f.apps[0].id, message: strict });
+  assert.equal(f.requests.filter(path => path.endsWith('/apps')).length, 1);
+});
+
+test('a poster goes straight to the named tour app and returns on the same WeChat', async t => {
+  const f = await directOpc(t);
+  f.apps[0].name = '旅行产品 哥伦步';
+  await f.ask('只要海报', async tools => {
+    const result = await tools.find(tool => tool.name === 'xmy_mask_dispatch')
+      .execute('poster', { capabilityId: '哥伦布', query: '只要海报' });
+    assert.equal(result.terminate, true);
+  });
+  assert.deepEqual(f.calls, [{ app_id: f.apps[0].id, message: '只要海报' }]);
+  assert.deepEqual(f.downloads, [f.sources[0]]);
+  assert.equal(f.sent[0].to, b.fromUserId);
+  assert.ok(f.sent[0].payloads[0].mediaUrl);
+});
+
+test('a WeChat turn cancelled during a cold name lookup cannot fall through to standalone dispatch', async t => {
+  const f = await directOpc(t);
+  f.apps[0].name = '旅行产品 哥伦步';
+  await f.ask('只要海报', async tools => {
+    const result = tools.find(tool => tool.name === 'xmy_mask_dispatch')
+      .execute('cancelled', { capabilityId: '哥伦布', query: '只要海报' });
+    f.hooks.get('run_stopped').handler({ sessions: [{ agentId: 'mask', sessionKey: key(b) }] });
+    await assert.rejects(result, { name: 'AbortError' });
+  });
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(f.sent, []);
+});
+
+test('ambiguous, hidden or unauthorized names never start a WeChat order', async t => {
+  const f = await directOpc(t);
+  await f.ask('帮我查旅行产品', async tools => {
+    const dispatch = tools.find(tool => tool.name === 'xmy_mask_dispatch');
+    for (const capabilityId of ['旅行助手', '内部工作流', '随便猜一个']) {
+      const output = await dispatch.execute('no-order', { capabilityId, query: '查旅行产品' });
+      assert.equal(output.terminate, undefined);
+      assert.equal(JSON.parse(output.content[0].text).action, capabilityId === '旅行助手' ? 'ambiguous_capability' : 'denied');
+    }
+  });
+  assert.deepEqual(f.requests, ['/api/v1/studio/apps']);
+  assert.deepEqual(f.calls, []);
+});
 
 test('WeChat delivers the OPC original once, keeps it readable, and observes text-only and view-only requests', async t => {
   const f = await directOpc(t);
