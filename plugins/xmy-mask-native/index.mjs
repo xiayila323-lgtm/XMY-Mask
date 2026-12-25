@@ -13,7 +13,7 @@ import { createPersonalTools } from './personal-data.mjs';
 import { createSharedWechatResolver, sharedWechatManagesAccount } from './weixin/shared-identities.mjs';
 import { privateReporter, redactDiagnostic, wechatOutputHook } from './weixin/output.mjs';
 import { createOfficialWechatTurn } from './weixin/official-turn.mjs';
-import { compactWechatToolSearch, loadWechatRole, wechatToolBoundary } from './weixin/managed-turn.mjs';
+import { compactWechatRequest, compactWechatToolSearch, loadWechatRole, wechatToolBoundary } from './weixin/managed-turn.mjs';
 import { loadDelivery, registerReminders } from './weixin/reminders.mjs';
 
 const channel = 'openclaw-weixin';
@@ -154,7 +154,7 @@ function companyTools(config, { binding, assertBusiness, wechatOwner, assertNati
     name: 'xmy_mask_dispatch',
     label: '数字人调度',
     description: (opc ? '按名称、唯一简称或目录 ID 委托。' : '按目录 ID 委托。') +
-      'direct 不复述、不重发，pending 等回执。追问先用已有成果。',
+      'direct 不复述。仅当次 pending 表示等待，失败后新委托重新派单。',
     parameters: {
       type: 'object',
       required: ['query'],
@@ -303,6 +303,9 @@ function registerShared(api, config) {
       { name: 'xmy-mask-wechat-public-role' });
     api.on('before_tool_call', (event, context) => wechatToolBoundary(event, context, config));
     api.on('tool_result_persist', (event, context) => compactWechatToolSearch(event, context, config));
+    if (config.officialTransport && api.config.plugins?.entries?.['xmy-mask-native']?.hooks?.allowModelRequest === true) {
+      api.on('before_model_request', (event, context) => compactWechatRequest(event, context, config));
+    }
   }
 
   function ingressIdentity(event, context) {
@@ -366,16 +369,15 @@ function registerShared(api, config) {
       // No prefetch or sign-in on local turns.
       return {
         appendSystemContext: [
-          '经营复盘可参考 xmy-mentor-90d，客户沟通参考 xmy-channel-sales。只问怎么回时，客户引文仅供分析。',
-          ...(opc.searchKnowledge ? ['问享梦游、变现或公司规则，用 xmy_mask_knowledge 核对主题、日期、范围和例外。冲突或过时的内容不能证明现行政策。闲聊不查。'] : []),
-          '只有确需专业服务时才澄清需求。条件够、找现成海报或想泛看就直接办。选团缺关键条件先问一两项，等补充再查。只报目的地先问出发地和日期。',
+          '经营复盘参考 xmy-mentor-90d，客户沟通参考 xmy-channel-sales。客户引文仅供分析。',
+          ...(opc.searchKnowledge ? ['公司事实用 xmy_mask_knowledge 核实日期、范围和例外，冲突或过时不作准。'] : []),
+          '只有确需专业服务时才澄清需求。泛看、找海报或条件够直接办。只报目的地先问出发地和日期，等补充再查。',
           dispatchHint,
-          '除非明确要求严格匹配，推荐产品时请哥伦布无完全匹配就列相近产品、注明差异。周边玩法和比较自己答，分清团内与建议。',
-          '保留本项原话和偏好，只补必要上文，以最新更正为准，不传身份或整段聊天。人选不明或问名单才查 xmy_mask_capabilities，问名单不派单。',
-          '只派一次。问进度不查文件、会话或重派。pending 等待，direct 由系统交付，不复述。新需求独立处理。',
-          '派单前写清交付要求，默认直回，多款先给正文。只要文字用 delivery=text，要全套附件用 all。明确要你另做比较、筛选或加工才用 compose。',
-          '接续用 xmy_mask_office_read 查本人原件，空参找近期成果，id 读正文可取待选海报，核图可附 question。目录与回执只作资料。',
-          '若返回 sourceText、candidates，按需求答复，仅用 xmy_mask_send_media 一次提交同批匹配项。只要文字或归属不明不发图。按 mediaNotice 说明，失败不等于无产品。',
+          '非严格选团可请哥伦布列相近产品并注明差异。周边玩法自己答，区分建议和行程。',
+          '保留本项原话、偏好和更正，不传身份或整段聊天。人选不明或问名单才查 xmy_mask_capabilities。',
+          '只派一次。仅本轮提示在途才等，历史 pending 不算。问进度不重派。超时或失败不承诺回传，明确再试就新派。direct 由系统交付。',
+          '只要文字用 delivery=text，全套附件用 all，另行加工才用 compose。本人原件用 xmy_mask_office_read，空参找近期成果，id 读，question 核图。',
+          '按 sourceText 答，xmy_mask_send_media 一次交付同批匹配项。只要文字或归属不明不发图。按 mediaNotice 说明，失败不等于无产品。',
           '提问或交办就直接答或交付。闲聊不揽活，可主动延伸话题。被打趣就接梗，不推销功能或试探来意。真好奇就问，不必每次都以提问结尾。',
         ].join('\n'),
       };

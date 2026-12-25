@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { createWechatIntake } from '../plugins/xmy-mask-native/weixin/intake.mjs';
 import { createWechatTasks } from '../plugins/xmy-mask-native/weixin/tasks.mjs';
 
 function fixture(t) {
@@ -79,6 +80,81 @@ test('timeout and uncertain errors cannot be retried by rephrasing the same subm
     assert.equal(calls, 1);
   }
   assert.deepEqual(queued, []);
+});
+
+test('a failed receipt releases only its own order before delivery, never announcing a pending or successful result', async t => {
+  const { tasks, queued, start } = fixture(t);
+  for (const action of ['timeout', 'unavailable', 'empty']) {
+    const old = Promise.withResolvers();
+    const other = Promise.withResolvers();
+    const calls = [];
+    const run = (turn, name, pending) => turn.dispatch('design', name, ({ onSubmit }) => {
+      onSubmit();
+      calls.push(name);
+      return pending.promise;
+    });
+    const first = start(), b = start('B');
+    const orders = [run(first, 'old', old), run(b, 'other', other)];
+    t.mock.timers.tick(20_000);
+    await Promise.all(orders);
+    tasks.end('A', first);
+    tasks.end('B', b);
+    old.resolve({ action });
+    await setImmediate();
+    const item = queued.shift();
+    assert.equal(item.completion.result.action, action);
+    const next = start();
+    assert.equal(next.busy, false);
+    assert.equal(start('B').busy, true);
+    assert.equal((await start('B').dispatch('design', '处理了吗', assert.fail)).localNotice.action, 'pending');
+    assert.deepEqual(calls, ['old', 'other']);
+    const fresh = Promise.withResolvers();
+    const retry = run(next, 'fresh', fresh);
+    tasks.end('A', undefined, item.job);
+    assert.equal(start().busy, true);
+    fresh.resolve({ action: 'completed' });
+    assert.equal((await retry).action, 'completed');
+    assert.deepEqual(calls, ['old', 'other', 'fresh']);
+    tasks.stop('B');
+    other.resolve({ action: 'completed' });
+    await setImmediate();
+    assert.equal(queued.length, 0);
+  }
+});
+
+test('a timeout during acknowledgement delivers one failure, no stale progress or second inference', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const queue = [], sent = [], answer = Promise.withResolvers();
+  const owner = { sessionKey: 'A', accountId: 'account', fromUserId: 'sender' };
+  let flush, runs = 0;
+  const intake = createWechatIntake({
+    runtime: {
+      debounce: { createInboundDebouncer({ onFlush }) {
+        flush = () => onFlush([queue.shift()], ({ dispatch }) => dispatch());
+        return { enqueue: item => queue.push(item) };
+      } },
+      reply: { async dispatchReplyWithBufferedBlockDispatcher({ replyOptions }) {
+        runs++;
+        const turn = intake.turnFor(owner, 'session', replyOptions.runId);
+        const call = turn.dispatch('opc/tours', '比较', () => answer.promise, undefined, 'compose');
+        t.mock.timers.tick(20_000);
+        turn.status = (await call).localNotice.action;
+        answer.resolve({ action: 'timeout' });
+        await setImmediate();
+      } },
+    },
+    prepareResult: ({ result }) => ({ reply: result.action }),
+    send({ payloads }) { sent.push(...payloads); return { status: 'sent' }; },
+    report: assert.fail,
+  });
+  await intake.accept({ owner, sessionId: 'session', source: { Body: '比较' }, uploads: { batch: [] },
+    verify: async () => ({ cfg: {} }) });
+  await flush();
+  assert.deepEqual(sent, []);
+  await flush();
+  assert.deepEqual(sent, [{ text: 'timeout' }]);
+  assert.equal(runs, 1);
+  assert.equal(queue.length, 0);
 });
 
 test('unbind and owner changes discard late results without cancelling a different owner', async t => {

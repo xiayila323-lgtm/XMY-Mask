@@ -56,7 +56,7 @@ XMY_QR_ROUTING_SDK="$SDK/routing.js" XMY_QR_TENCENT_DIST="$WX/dist" npm test
 | `__OPC_ORIGIN__`、`__OPC_COMPANY_ID__` | 从现有授权环境取得的服务地址、公司编号。缺少时暂不合并 `columbus` 对象，明确报告数字人待接入 |
 
 1. **角色与 Skill**。在状态目录内单独建立 `workspace-mask` 和 `xmy-mask-runtime/public`。新安装的桌面工作区使用 `agent/` 的角色文件。微信公共目录只放 [微信角色](../configs/mask-wechat-role.md) 重命名为 `AGENTS.md`、`agent/` 中的 `SOUL.md`、`IDENTITY.md`、`CAPABILITIES.md`，以及一份 `agent/skills/`。通过 `skills.load.extraDirs` 共享这份技能。目录必须是真实目录，公共根目录不能混入 `BOOTSTRAP.md`、`.DS_Store`、`._*` 或个人资料。保留已存在的个人工作区。
-2. **模型与知识库**。在 Mac 本地为 Mask 配置模型提供方，核实 `volcengine/deepseek-v4-1-flash-260910` 实际可用。若缺少模型、Knowledge 插件或知识库内容，分别报告。不要把本机已有的其他代理默认模型一起改掉。
+2. **模型与知识库**。在 Mac 本地为 Mask 配置模型提供方，核实 `volcengine/doubao-seed-2-0-mini-260428` 可调用并支持文字和图片。专用实例的 `agents.defaults.model` 与 `agents.entries.mask.model` 可用同一值，共享实例保留其他代理的模型选择。若缺少模型、Knowledge 插件或知识库内容，分别报告。
 3. **第一个微信**。当前插件在官方传输模式下需要非空的 `managedAccountIds`。已有有效配置就保留真实列表与更具体的账号路由。全新空环境先只加载官方腾讯渠道，暂不载入 Mask 插件配置。经用户同意，在 Mac 运行 `"$OC" channels login --channel openclaw-weixin` 用真实微信完成首次授权。从官方 `openclaw-weixin/accounts.json` 读取已确认归属的账号 ID，再合并 Mask 配置。不要编造测试 ID、主理人编号或填写空数组。示例通配路由仅用于本机专属 Mask 的微信入口，已有账号须保持原归属。
 4. **个人数据**。保留 `identityFile` 的本机路径。已有业务身份快照按实际授权迁移，没有正式绑定时不编造绑定。官方微信普通私聊依靠真实入站和原生路由。不要复制一人的目录给另一个人。正式身份相关的主动提醒需单独验收。
 5. **数字人**。沿用 `columbus` 配置项接入 OPC 动态目录，按原环境需要保留 `posterDns`。测试环境支持演示登录时才有自动续期。需要另行提供凭据时用运行机本地的 `XMY_MASK_OPC_TOKEN`，不要写入 Git 或发送到聊天。未配置时不得宣称数字人已可用。

@@ -16,7 +16,7 @@ export const opcNotices = {
   unavailable: '数字人调用失败，暂时无法确认结果。',
   image_unavailable: '未取得本次要用的图片原件。请核对本人会话里的图片，最多 9 张，每张不超过 20 MB。未派单。',
   image_upload_failed: '原图未能全部上传，已停止派单，没有改用文字重画。',
-  timeout: '数字人响应超时，尚未确认结果。为避免重复执行，没有自动重发。',
+  timeout: '这次等到超时，还没拿到结果。我已停止等待，没有自动重发。需要的话可以重新发起。',
   empty: '数字人没有返回可交付的内容，无法确认查询结果。',
   cancelled: '本次数字人任务已结束。',
 };
@@ -219,18 +219,36 @@ export function createOpcClient({ origin, companyId, knowledgeBaseId }, readToke
   // OPC test workflows retain follow-ups per company and application. Start
   // fresh when switching WeChat owners, keeping consecutive follow-ups intact.
   const owners = new Map(), running = new Map();
-  function dispatch(id, query, requestId, context) {
-    return waitFor(enqueue(id, query, requestId, context), context.signal);
+  async function dispatch(id, query, requestId, context) {
+    // The deadline covers the queue as well as the stream. A timed out
+    // waiter must not overtake the current owner or POST when its slot opens.
+    const deadline = new AbortController();
+    const signal = context.signal ? AbortSignal.any([context.signal, deadline.signal]) : deadline.signal;
+    const total = setTimeout(() => deadline.abort(), totalMs).unref();
+    let timeoutPhase = 'queue';
+    const start = () => {
+      signal.throwIfAborted();
+      timeoutPhase = 'total';
+      return run(id, query, requestId, { ...context, signal });
+    };
+    try {
+      return await waitFor(enqueue(id, start, signal), signal);
+    } catch (error) {
+      context.signal?.throwIfAborted();
+      if (!deadline.signal.aborted) throw error;
+      return { action: 'timeout', timeoutPhase };
+    } finally {
+      clearTimeout(total);
+    }
   }
-  async function enqueue(id, query, requestId, context) {
-    context.signal?.throwIfAborted();
+  async function enqueue(id, start, signal) {
+    signal.throwIfAborted();
     const catalog = await list();
-    context.signal?.throwIfAborted();
+    signal.throwIfAborted();
     if (catalog.status !== 'ok') return { action: catalog.status };
     if (!catalog.capabilities.some(app => app.id === id)) return { action: 'denied' };
     // Two callers must not write the same test account's conversation concurrently.
     const previous = running.get(id) ?? Promise.resolve();
-    const start = () => run(id, query, requestId, context);
     const turn = previous.then(start, start);
     running.set(id, turn);
     try { return await turn; }
@@ -264,23 +282,17 @@ export function createOpcClient({ origin, companyId, knowledgeBaseId }, readToke
   }
 
   async function run(id, query, requestId, { signal, sessionKey, assertCurrent, prepareImages, onSubmit, onStreaming }) {
-    signal?.throwIfAborted();
-    await assertCurrent?.();
     const timeout = new AbortController();
-    const stop = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
+    const stop = AbortSignal.any([signal, timeout.signal]);
     let timeoutPhase = 'connect', idle;
     function onProgress() {
       clearTimeout(idle);
       idle = setTimeout(() => timeout.abort(), idleMs).unref();
     }
-    const total = setTimeout(() => {
-      if (timeout.signal.aborted) return;
-      timeoutPhase = 'total';
-      timeout.abort();
-    }, totalMs).unref();
     onProgress();
     const fresh = owners.get(id) !== sessionKey;
     try {
+      await waitFor(assertCurrent?.(), stop);
       const body = { app_id: id.slice(prefix.length), message: query };
       let verify = assertCurrent;
       if (prepareImages) {
@@ -296,7 +308,7 @@ export function createOpcClient({ origin, companyId, knowledgeBaseId }, readToke
           body.attachments.push(attachment);
           onProgress();
         }
-        await verify();
+        await waitFor(verify(), stop);
         timeoutPhase = 'connect';
       }
       owners.delete(id);
@@ -326,19 +338,19 @@ export function createOpcClient({ origin, companyId, knowledgeBaseId }, readToke
         await waitFor(response.body.cancel(), stop);
         throw error;
       }
-      const result = await readOpcResult(response.body, { signal: stop, onProgress, inputs: body.attachments });
+      const result = await waitFor(readOpcResult(response.body, { signal: stop, onProgress, inputs: body.attachments }), stop);
       stop.throwIfAborted();
       if (typeof verifyResult === 'function') {
         await waitFor(verifyResult(), stop);
         stop.throwIfAborted();
-      } else await assertCurrent?.();
+      } else await waitFor(assertCurrent?.(), stop);
       if (result.action === 'completed' || result.action === 'needs_input') {
         owners.set(id, sessionKey);
         if (body.attachments?.length) return { ...result, submittedImageCount: body.attachments.length };
       }
       return result;
     } catch (error) {
-      signal?.throwIfAborted();
+      signal.throwIfAborted();
       if (timeoutPhase === 'images') return { action: 'image_unavailable' };
       if (timeoutPhase === 'upload') return { action: 'image_upload_failed' };
       if (timeout.signal.aborted || error?.name === 'TimeoutError' || networkTimeouts.has(error?.cause?.code ?? error?.code)) {
@@ -347,7 +359,6 @@ export function createOpcClient({ origin, companyId, knowledgeBaseId }, readToke
       return { action: 'unavailable' };
     } finally {
       clearTimeout(idle);
-      clearTimeout(total);
     }
   }
   const nameFor = id => directory?.result.capabilities.find(app => app.id === id)?.name;

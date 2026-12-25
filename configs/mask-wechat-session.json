@@ -1,4 +1,12 @@
 {
+  "tools": {
+    "toolSearch": { "enabled": true, "mode": "tools", "include": [{ "name": "*" }] }
+  },
+  "plugins": {
+    "entries": {
+      "xmy-mask-native": { "hooks": { "allowConversationAccess": true, "allowModelRequest": true } }
+    }
+  },
   "session": {
     "resetByChannel": {
       "openclaw-weixin": { "mode": "idle", "idleMinutes": 15 }

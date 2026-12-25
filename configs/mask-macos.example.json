@@ -15,7 +15,7 @@
         "identity": { "name": "mask" },
         "workspace": "__STATE__/workspace-mask",
         "agentDir": "__STATE__/agents/mask/agent",
-        "model": "volcengine/deepseek-v4-1-flash-260910",
+        "model": "volcengine/doubao-seed-2-0-mini-260428",
         "fastModeDefault": true,
         "thinkingDefault": "low",
         "memory": { "search": { "rememberAcrossConversations": false } }
@@ -38,7 +38,7 @@
       "openclaw-weixin": { "enabled": true },
       "xmy-mask-native": {
         "enabled": true,
-        "hooks": { "allowConversationAccess": true },
+        "hooks": { "allowConversationAccess": true, "allowModelRequest": true },
         "config": {
           "officialTransport": true,
           "managedAccountIds": ["__PAIRED_WECHAT_ACCOUNT_ID__"],

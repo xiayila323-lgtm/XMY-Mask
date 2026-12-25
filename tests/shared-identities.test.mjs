@@ -178,6 +178,7 @@ test('the shared plugin preserves other agents and the separate legacy Mask bind
 
 function setupOfficialOpc(t, { channel, stream } = {}) {
   const { cfg, stateDirectory } = setup(t, { managedAccountIds: [a.accountId, b.accountId] });
+  cfg.plugins.entries['xmy-mask-native'].hooks = { allowConversationAccess: true, allowModelRequest: true };
   const routingSdkPath = join(stateDirectory, 'routing.cjs');
   writeFileSync(routingSdkPath, [
     'const buildAgentSessionKey = ' + buildAgentSessionKey.toString() + ';',
@@ -382,6 +383,7 @@ test('explicit compose requests let Mask select originals for the verified WeCha
     JSON.parse((await tool.execute('select', { batch, indices })).content[0].text);
   assert.deepEqual(requests, []);
   const promptHook = hooks.get('before_prompt_build');
+  assert.equal(typeof hooks.get('before_model_request').handler, 'function');
   assert.equal(typeof hooks.get('tool_result_persist').handler, 'function');
   const promptContext = { agentId: 'mask', channel: channelId, sessionKey: key(b) };
   assert.equal(await promptHook.handler({}, { ...promptContext, agentId: 'main' }), undefined);
@@ -393,7 +395,8 @@ test('explicit compose requests let Mask select originals for the verified WeCha
     const data = await promptHook.handler({ prompt }, promptContext);
     assert.deepEqual(requests, []);
     assert.equal(data.prependContext, undefined);
-    assert.ok(data.appendSystemContext.length < 900);
+    assert.ok(data.appendSystemContext.length < 720);
+    assert.match(data.appendSystemContext, /历史 pending 不算.*超时.*新派/u);
     assert.match(data.appendSystemContext, /xmy-channel-sales/u);
     assert.match(data.appendSystemContext, /xmy-mentor-90d/u);
     assert.match(data.appendSystemContext, /xmy_mask_knowledge/u);

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { compactWechatToolSearch, loadWechatRole, nativeSessionWorkspace, wechatToolBoundary } from '../plugins/xmy-mask-native/weixin/managed-turn.mjs';
+import { compactWechatRequest, compactWechatToolSearch, loadWechatRole, nativeSessionWorkspace, wechatToolBoundary } from '../plugins/xmy-mask-native/weixin/managed-turn.mjs';
 
 function fixture(t) {
   const state = realpathSync(mkdtempSync(join(tmpdir(), 'mask-role-')));
@@ -27,6 +27,48 @@ function fixture(t) {
   };
   return { state, root, cfg, key, workspace, load };
 }
+
+test('WeChat only sends three preceding turns, without splitting uploads, instructions or tool pairs', t => {
+  const { cfg, key } = fixture(t);
+  const settings = cfg.plugins.entries['xmy-mask-native'].config;
+  const ctx = { agentId: 'mask', sessionKey: key('one') };
+  const prefix = [{ role: 'system', content: 'policy' }, { role: 'developer', content: 'role' }];
+  const turn = id => [
+    { role: 'user', content: [{ type: 'image_url', image_url: { url: 'fixture' } }] },
+    { role: 'user', content: '需求 ' + id },
+    { role: 'assistant', tool_calls: [{ id }] },
+    { role: 'tool', tool_call_id: id, content: '资料'.repeat(2500) },
+    { role: 'assistant', content: '答复 ' + id },
+  ];
+  const recent = [...turn('a'), ...turn('b'), ...turn('c'), ...turn('current').slice(0, -1)];
+  const payload = { model: 'mini', tools: [{ name: 'dispatch_action' }], tool_choice: 'auto', stream: true,
+    messages: [...prefix, ...turn('old'), ...turn('older'), ...recent] };
+  const original = structuredClone(payload);
+  const event = { runtime: 'embedded', requestKind: 'turn', provider: 'volcengine', payload };
+  const run = (overrides = {}, context = ctx) => compactWechatRequest({ ...event, ...overrides }, context, settings);
+  const projected = run().payload;
+  assert.deepEqual(payload, original);
+  assert.deepEqual(projected, { ...payload, messages: [...prefix, ...recent] });
+  assert.equal(projected.tools, payload.tools);
+  assert.equal(run({ payload: projected }), undefined);
+  for (const context of [{ ...ctx, agentId: 'main' }, { ...ctx, sessionKey: key('unknown') },
+    { ...ctx, sessionKey: 'agent:mask:openclaw-weixin:one:group:1' }, { ...ctx, sessionKey: 'agent:mask:webchat:private' }]) {
+    assert.equal(run({}, context), undefined);
+  }
+  for (const extra of [{ runtime: 'cli' }, { requestKind: 'compaction' }, { requestKind: 'side_question' },
+    { provider: 'other' }, { payload: { input: [] } }, { payload: { messages: [...payload.messages, ...prefix] } },
+    { payload: { messages: [null, ...payload.messages] } }]) assert.equal(run(extra), undefined);
+});
+
+test('dedicated Mask input settings keep the native directory and skip channel reload settings', () => {
+  const read = file => JSON.parse(readFileSync(new URL('../configs/' + file, import.meta.url)));
+  const session = read('mask-wechat-session.json');
+  const mac = read('mask-macos.example.json');
+  assert.equal(mac.agents.entries.mask.model, 'volcengine/doubao-seed-2-0-mini-260428');
+  assert.equal(session.channels, undefined);
+  assert.deepEqual(session.tools, { toolSearch: { enabled: true, mode: 'tools', include: [{ name: '*' }] } });
+  for (const cfg of [session, mac]) assert.equal(cfg.plugins.entries['xmy-mask-native'].hooks.allowModelRequest, true);
+});
 
 test('only large native search catalogues shrink on WeChat transcript write, never the live result', t => {
   const { cfg, key } = fixture(t);

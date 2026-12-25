@@ -45,6 +45,29 @@ function isWechatSession(agentId, key, settings) {
 
 const hostTools = new Set(['gateway', 'openclaw', 'plugins', 'nodes', 'computer', 'terminal', 'portal', 'secrets', 'process']);
 
+// Work on the provider copy only. Cut at whole user turns, never in a
+// tool call/result chain. Consecutive user parts can be one upload batch.
+export function compactWechatRequest(event, ctx, settings) {
+  if (event.runtime !== 'embedded' || event.requestKind !== 'turn' || event.provider !== 'volcengine' ||
+      !isWechatSession(ctx.agentId, ctx.sessionKey, settings)) return;
+  const { payload } = event;
+  const messages = payload?.messages;
+  if (!Array.isArray(messages)) return;
+  const turns = [];
+  for (const [i, message] of messages.entries()) {
+    if (message?.role === 'user') {
+      if (messages[i - 1]?.role !== 'user') turns.push(i);
+    } else if (message?.role === 'system' || message?.role === 'developer') {
+      // Unknown layouts with interleaved instructions are left intact.
+      if (turns.length) return;
+    } else if (!turns.length || !['assistant', 'tool'].includes(message?.role)) return;
+  }
+  if (turns.length <= 4) return;
+  return { payload: { ...payload, messages: [
+    ...messages.slice(0, turns[0]), ...messages.slice(turns.at(-4)),
+  ] } };
+}
+
 // Only the transcript copy of a native tool catalogue needs an index. The
 // model executing this search still gets the full, current descriptions.
 export function compactWechatToolSearch({ message, isSynthetic }, ctx, settings) {

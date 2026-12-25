@@ -23,16 +23,19 @@ export function createWechatTasks({ enqueue, report }) {
       runId, sessionId, scope: lane.scope, lane, batches: new Map(),
       signal: AbortSignal.any([lane.controller.signal, draft.signal]),
       deferred: false, answered: false, announce: false,
-      busy: [...jobs].some(job => job.scope === lane.scope),
+      get busy() { return [...jobs].some(job => job.scope === lane.scope && job.state === 'pending'); },
       direct: [],
       async dispatch(capabilityId, query, invoke, signal, delivery = 'direct') {
         signal?.throwIfAborted();
         lane.controller.signal.throwIfAborted();
         if (completion) return notice('result_only', '本轮只交付已返回的结果，不再次委托。');
         if (sent.has(capabilityId)) return notice('already_submitted', '这项委托已提交过，请依据已有结果回复。未确认结果也不要自动重派。');
-        const prior = [...jobs].find(j => j.scope === lane.scope && j.capabilityId === capabilityId);
-        if (prior) return prior.queued
-          ? notice('received', '回执已到，等待发送。不要再次提交。') : waiting();
+        const prior = [...jobs].find(j => j.scope === lane.scope && j.capabilityId === capabilityId && j.state !== 'failed');
+        if (prior) {
+          turn.waitingFor = prior;
+          return prior.state === 'received'
+            ? notice('received', '回执已到，等待发送。不要再次提交。') : waiting();
+        }
         if (!lane.sealed && lane.queued) {
           draft.abort();
           return notice('superseded', '补充已合并，旧草稿未提交。结束本轮，不再调用工具。');
@@ -47,10 +50,11 @@ export function createWechatTasks({ enqueue, report }) {
         let detached = false;
         const cancel = () => controller.abort();
         const job = {
-          key, scope: lane.scope, capabilityId, controller,
+          key, scope: lane.scope, capabilityId, controller, state: 'pending',
           yield(announce = false) {
-            if (detached || controller.signal.aborted || job.queued) return;
+            if (detached || controller.signal.aborted || job.state !== 'pending') return;
             detached = true;
+            turn.waitingFor = job;
             turn.deferred = true;
             turn.announce ||= announce;
             signal?.removeEventListener('abort', cancel);
@@ -78,6 +82,9 @@ export function createWechatTasks({ enqueue, report }) {
             signal?.removeEventListener('abort', cancel);
           }
           controller.signal.throwIfAborted();
+          // An error may still need its own verified delivery, but it no
+          // longer owns the capability or promises a future result.
+          job.state = ['completed', 'needs_input'].includes(result.action) ? 'received' : 'failed';
           if (!detached) {
             turn.answered = true;
             return result;

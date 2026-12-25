@@ -268,3 +268,33 @@ test('one test-app conversation runs in order and starts fresh when the WeChat o
   await call('a');
   assert.deepEqual(fresh, ['true', 'true', undefined, 'true']);
 });
+
+test('OPC includes queue time in its deadline and cannot submit an expired order later', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
+  const chats = [];
+  const client = createOpcClient(server, () => 'token', async (url, { headers }) => {
+    if (url.endsWith('/apps')) return Response.json(apps);
+    const id = headers['X-OPC-Client-Request-ID'];
+    chats.push(id);
+    if (id === 'first') await first.promise;
+    if (id === 'second') await second.promise;
+    return stream();
+  });
+  const call = id => client.dispatch('opc/copy', '需求', id, { sessionKey: id });
+  const a = call('first'), b = call('second'), c = call('expired');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(chats, ['first']);
+  t.mock.timers.tick(240_000);
+  first.resolve();
+  assert.equal((await a).action, 'completed');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(chats, ['first', 'second']);
+  t.mock.timers.tick(240_000);
+  assert.deepEqual(await b, { action: 'timeout', timeoutPhase: 'total' });
+  assert.deepEqual(await c, { action: 'timeout', timeoutPhase: 'queue' });
+  assert.equal((await call('fresh')).action, 'completed');
+  second.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(chats, ['first', 'second', 'fresh']);
+});
