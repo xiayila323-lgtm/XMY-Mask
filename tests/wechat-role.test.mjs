@@ -114,6 +114,23 @@ test('the WeChat role selects native skills without narrowing the OpenClaw catal
   assert.match(role.content, /xmy_mask_office_read.*question/u);
 });
 
+test('the shared dispatch skill stays discoverable without inlining its tool examples into every chat', async t => {
+  const { root, load } = fixture(t);
+  const directory = join(root, 'skills', 'xmy-dispatch');
+  mkdirSync(directory, { recursive: true });
+  const skill = readFileSync(new URL('../agent/skills/xmy-dispatch/SKILL.md', import.meta.url), 'utf8');
+  const example = JSON.parse(skill.match(/`(\{"id":.*?\}\})`/u)[1]);
+  assert.equal(example.id, 'xmy_mask_office_read');
+  assert.ok(example.args.id);
+  writeFileSync(join(directory, 'SKILL.md'), skill);
+  writeFileSync(join(root, 'AGENTS.md'), readFileSync(new URL('../configs/mask-wechat-role.md', import.meta.url)));
+  for (const id of ['one', 'two']) {
+    const files = await load(id);
+    assert.match(files[0].content, /xmy-dispatch/u);
+    assert.equal(files.some(f => f.content.includes(JSON.stringify(example))), false);
+  }
+});
+
 test('invalid role files cannot inject linked data or restore a stale role', async t => {
   const { state, root, cfg, key } = fixture(t);
   const context = { sessionKey: key('one'), bootstrapFiles: [{ name: 'AGENTS.md', content: 'stale' }] };
