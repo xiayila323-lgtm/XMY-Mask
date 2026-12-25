@@ -283,7 +283,7 @@ if (process.env.XMY_QR_ROUTING_SDK && process.env.XMY_QR_TENCENT_DIST) {
     const decision = await f.incoming('one', finalizeInboundContext(inquiry), lookup.runId);
     assert.equal(decision.queuedFinal, true);
     const balance = render(f.replies.get('one').at(-1).text);
-    assert.match(balance, /1 积分/u);
+    assert.match(balance, /工作台 AI 助理.*1 积分/u);
     const confirmed = await applyWeixinMessageSendingHook({ ...lookup, text: balance });
     assert.equal(confirmed.cancelled, false);
     emitWeixinMessageSent({ ...lookup, content: confirmed.text, success: true });
@@ -291,6 +291,16 @@ if (process.env.XMY_QR_ROUTING_SDK && process.env.XMY_QR_TENCENT_DIST) {
     await workbench.flush();
     assert.deepEqual(rows.slice(2).map(r => [r.role, r.content, r.usage]),
       [['user', '我现在还剩下多少积分', undefined], ['assistant', balance, undefined]]);
+    const question = '那刚才这个数是哪来的？';
+    const followup = weixinMessageToMsgContext({ from_user_id: 'peer-one', message_id: 'provider-3',
+      create_time_ms: 1797100000124, item_list: [{ type: 1, text_item: { text: question } }] }, 'one');
+    let forwarded;
+    await f.incoming('one', finalizeInboundContext(followup), undefined, ctx => { forwarded = ctx; });
+    const final = finalizeInboundContext(forwarded);
+    assert.equal(final.agentText, question);
+    assert.match(final.ChannelPromptContext.join(''), /工作台 AI 助理.*1 积分/u);
+    await workbench.flush();
+    assert.equal(rows.at(-1).content, question);
   });
 }
 
@@ -933,9 +943,10 @@ function buffered(t, { generate = async () => ({ text: '处理完了' }), delive
         const info = { kind };
         const prepared = await dispatcherOptions.beforeDeliver(notice, info);
         outcomes.push(await dispatcherOptions.deliver(prepared, info));
-      });
+      }, replyOptions.abortSignal);
       f.hooks.modelOutput({
         runId, sessionId: f.saved.get(ctx.SessionKey).sessionId, assistantTexts: [payload.text],
+        lastAssistant: replyOptions.abortSignal.aborted ? { stopReason: 'aborted' } : undefined,
         usage: { input: 36, cacheRead: 4, output: 10 },
       }, { channel, sessionKey: ctx.SessionKey });
       const info = { kind: 'final' };
@@ -992,7 +1003,7 @@ test('personal balance questions use one fresh workbench result per owner withou
     return { status: 'allow', billingEnabled: balances[accountId] > 0, remainingPoints: balances[accountId] };
   } });
   await f.receive('我现在还剩下多少积分');
-  await f.receive('查一下余额', 'two');
+  await f.receive('查一下工作台 AI 助理的余额', 'two');
   await Promise.all([f.flush(), f.flush('two')]);
   balances.one = 0;
   await f.receive('我的积分还有多少？');
@@ -1011,6 +1022,50 @@ test('personal balance questions use one fresh workbench result per owner withou
   assert.equal(new Set(f.output.map(r => r.id)).size, 3);
 });
 
+test('only the confirmed balance and the current pre-reply figure accompany follow-ups in this chat', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  let remainingPoints = 3.215331;
+  const f = buffered(t, { quota: async () => ({ status: 'allow', remainingPoints }) });
+  await f.receive('现在多少积分');
+  await f.flush();
+  assert.match(f.sent[0].payload.text, /工作台 AI 助理.*3\.215331 积分/u);
+  remainingPoints = 3.18;
+  await f.receive('不对啊，小程序上看是3.228');
+  await f.flush();
+  await f.receive('那你这个积分哪里来的');
+  await f.flush();
+  assert.equal(f.runs.length, 2);
+  for (const ctx of f.runs) {
+    assert.match(ctx.ChannelPromptContext.join(''), /工作台 AI 助理.*3\.215331.*本轮.*3\.18/u);
+    assert.doesNotMatch(ctx.Body, /3\.215331|3\.18/u);
+  }
+  assert.deepEqual(f.input.map(row => row.content), ['现在多少积分', '不对啊，小程序上看是3.228', '那你这个积分哪里来的']);
+  await f.receive('那你这个积分哪里来的', 'two');
+  await f.flush('two');
+  assert.doesNotMatch(JSON.stringify(f.runs.at(-1)), /3\.215331|3\.18/u);
+  t.mock.timers.tick(15 * 60_000);
+  await f.receive('你好');
+  await f.flush();
+  assert.doesNotMatch(JSON.stringify(f.runs.at(-1)), /3\.215331|3\.18/u);
+});
+
+test('a new session or replacement grant cannot inherit an old balance receipt', async t => {
+  const f = buffered(t, { quota: async () => ({ status: 'allow', remainingPoints: 7.345 }) });
+  await f.receive('积分余额');
+  await f.flush();
+  f.saved.get(key('one', 'peer-one')).sessionId = 'new-chat';
+  await f.receive('你刚才说了什么');
+  await f.flush();
+  assert.doesNotMatch(JSON.stringify(f.runs.at(-1)), /7\.345/u);
+  await f.receive('积分余额');
+  await f.flush();
+  f.json('accounts/one.json', { userId: 'peer-one', token: 'updated', savedAt: '2026-12-02T09:00:00.000Z' });
+  await f.receive('你刚才说了什么');
+  await f.flush();
+  assert.equal(f.runs.length, 2);
+  assert.doesNotMatch(JSON.stringify(f.runs.at(-1)), /7\.345/u);
+});
+
 test('balance delivery requires confirmation and an exhausted grant keeps the workbench notice', async t => {
   const failed = buffered(t, { delivery: 'failed', quota: async () =>
     ({ status: 'allow', billingEnabled: true, remainingPoints: 8.25 }) });
@@ -1019,6 +1074,9 @@ test('balance delivery requires confirmation and an exhausted grant keeps the wo
   assert.match(failed.sent[0].payload.text, /8\.25/u);
   assert.equal(failed.output.length, 0);
   assert.equal(failed.runs.length, 0);
+  await failed.receive('你上次给我的数字是什么');
+  await failed.flush();
+  assert.equal(failed.runs[0].ChannelPromptContext, undefined);
   const empty = buffered(t, { quota: async () =>
     ({ status: 'deny', billingEnabled: true, remainingPoints: 0, message: '本月积分已用完，请充值。' }) });
   await empty.receive('查积分');
@@ -1365,6 +1423,35 @@ test('late text starts a new ordinary task instead of repeatedly withdrawing an 
   await f.flush();
   assert.deepEqual(f.runs.map(x => x.Body), ['整理报价', '查三亚海报']);
   assert.deepEqual(f.sent.map(x => x.payload.text), ['已答复1', '已答复2']);
+  assert.deepEqual(f.reports, []);
+});
+
+test('a superseded unsent dispatch stops the draft model loop without aborting the merged turn', async t => {
+  const signals = [], submissions = [], actions = [];
+  const f = buffered(t, { generate: async (ctx, n, emit, signal) => {
+    signals.push(signal);
+    if (n === 1) await f.receive('顺时针');
+    const owner = f.hooks.memoryOwner({ agentId: 'mask', messageChannel: channel,
+      agentAccountId: ctx.AccountId, sessionKey: ctx.SessionKey, requesterSenderId: ctx.From });
+    const turn = f.hooks.intake.turnFor(owner, f.saved.get(ctx.SessionKey).sessionId);
+    const result = await turn.dispatch('opc/design', ctx.Body, ({ onSubmit }) => {
+      onSubmit();
+      submissions.push(ctx.Body);
+      return { action: 'completed' };
+    }, signal);
+    actions.push(result.localNotice?.action ?? result.action);
+    if (signal.aborted) return { text: 'Aborted', isError: true };
+    return { text: '已按最终要求处理' };
+  } });
+  await f.receive('把三碗菜换个顺序');
+  await f.flush();
+  await f.flush();
+  assert.deepEqual(signals.map(s => s.aborted), [true, false]);
+  assert.deepEqual(actions, ['superseded', 'completed']);
+  assert.deepEqual(submissions, ['把三碗菜换个顺序\n顺时针']);
+  assert.deepEqual(f.sent.map(m => m.payload.text), ['已按最终要求处理']);
+  assert.equal(f.output.length, 1);
+  assert.deepEqual(f.output[0].usage, { input: 80, output: 20, total: 100 });
   assert.deepEqual(f.reports, []);
 });
 

@@ -381,6 +381,7 @@ test('Mask reviews OPC results before submitting selected originals to the verif
     JSON.parse((await tool.execute('select', { batch, indices })).content[0].text);
   assert.deepEqual(requests, []);
   const promptHook = hooks.get('before_prompt_build');
+  assert.equal(typeof hooks.get('tool_result_persist').handler, 'function');
   const promptContext = { agentId: 'mask', channel: channelId, sessionKey: key(b) };
   assert.equal(await promptHook.handler({}, { ...promptContext, agentId: 'main' }), undefined);
   assert.equal(await promptHook.handler({}, { ...promptContext, sessionKey: 'agent:mask:dashboard:private' }), undefined);
@@ -391,6 +392,7 @@ test('Mask reviews OPC results before submitting selected originals to the verif
     const data = await promptHook.handler({ prompt }, promptContext);
     assert.deepEqual(requests, []);
     assert.equal(data.prependContext, undefined);
+    assert.ok(data.appendSystemContext.length < 900);
     assert.match(data.appendSystemContext, /xmy-channel-sales/u);
     assert.match(data.appendSystemContext, /xmy-mentor-90d/u);
     assert.match(data.appendSystemContext, /xmy_mask_knowledge/u);

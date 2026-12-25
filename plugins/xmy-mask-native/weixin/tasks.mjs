@@ -12,8 +12,11 @@ export function createWechatTasks({ enqueue, report }) {
     const { owner, sessionId, lane, verify, completion } = item;
     const key = owner.sessionKey;
     const sent = new Set();
+    // This draft can be cancelled without cancelling the next flush of the same lane.
+    const draft = new AbortController();
     const turn = {
       runId, sessionId, scope: lane.scope, lane, batches: new Map(),
+      signal: AbortSignal.any([lane.controller.signal, draft.signal]),
       deferred: false, answered: false, announce: false,
       busy: [...jobs].some(job => job.scope === lane.scope),
       async dispatch(capabilityId, query, invoke, signal) {
@@ -24,7 +27,10 @@ export function createWechatTasks({ enqueue, report }) {
         const prior = [...jobs].find(j => j.scope === lane.scope && j.capabilityId === capabilityId);
         if (prior) return prior.queued
           ? notice('received', '回执已收到，正在核对，稍后单独回复。不要再次提交。') : waiting();
-        if (!lane.sealed && lane.queued) return notice('superseded', '有新输入，尚未提交，等待合并后处理。');
+        if (!lane.sealed && lane.queued) {
+          draft.abort();
+          return notice('superseded', '补充已合并，旧草稿未提交。结束本轮，不再调用工具。');
+        }
 
         // Freeze the original user message before any side effects. New
         // uploads and instructions cannot amend an order already in flight.

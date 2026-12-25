@@ -144,7 +144,8 @@ export function createWechatIntake({ runtime, send, report, startTyping, prepare
       // Check the final batch, not each input or the SDK's re-entry. Detached
       // results also start a fresh model run and must pass the same check.
       if (checkQuota) {
-        const notice = await checkQuota(owner, verify, signal, completion || lane.previous ? undefined : text);
+        const notice = await checkQuota(owner, verify, signal, completion || lane.previous ? undefined : text,
+          completion ? undefined : ctx);
         // A supplement can arrive while the workbench answers. Keep the
         // original request with it, without sending a second notice or draft.
         if (lane.queued) {
@@ -186,7 +187,7 @@ export function createWechatIntake({ runtime, send, report, startTyping, prepare
       dispatched = true;
       await runtime.reply.dispatchReplyWithBufferedBlockDispatcher({
         ctx, cfg, replyOptions: {
-          runId, abortSignal: signal, disableBlockStreaming: true, suppressToolProgressMessages: true,
+          runId, abortSignal: turn.signal, disableBlockStreaming: true, suppressToolProgressMessages: true,
         },
         dispatcherOptions: {
           async beforeDeliver(payload) {
@@ -208,7 +209,7 @@ export function createWechatIntake({ runtime, send, report, startTyping, prepare
             // real errors and warnings about possible tool side effects.
             const missing = payload.isStatusNotice && superseded &&
               payload.text === 'No answer was returned. Ask again if you still need one.';
-            if (plain && (payload.isError ? missing : info.kind !== 'final' || payload.isStatusNotice ||
+            if (turn.signal.aborted || plain && (payload.isError ? missing : info.kind !== 'final' || payload.isStatusNotice ||
                 payload.isCommentary || payload.isReasoning || superseded)) {
               return { visibleReplySent: false, suppression: { reason: 'channel_transform' } };
             }
@@ -218,12 +219,12 @@ export function createWechatIntake({ runtime, send, report, startTyping, prepare
             await sendWechatPayload(send, live.cfg, owner, payload, signal, runId);
           },
           onError: () => {
-            if (!signal.aborted) logException(report, 'wechat-intake', 'WeChat delivery failed');
+            if (!turn.signal.aborted) logException(report, 'wechat-intake', 'WeChat delivery failed');
           },
         },
       });
     } catch {
-      if (!signal.aborted) logException(report, 'wechat-intake', visible ? 'Unconfirmed WeChat delivery' :
+      if (!signal.aborted && !turn?.signal.aborted) logException(report, 'wechat-intake', visible ? 'Unconfirmed WeChat delivery' :
         dispatched ? 'WeChat batch dispatch failed' : 'WeChat batch preparation failed');
     } finally {
       tasks.end(key, turn, items[0].job);

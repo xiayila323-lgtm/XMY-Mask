@@ -9,14 +9,14 @@ const section = {
   type: 'object', additionalProperties: false, required: ['heading'],
   properties: {
     heading, text: { type: 'string' }, bullets: { type: 'array', items: { type: 'string' } },
-    imageId: { type: 'string', description: '在 Word、PPT 或 PDF 本节嵌入本人 JPEG/PNG 原图。填 xmy_mask_office_read 的图片 id 或数字人候选 readId，不能填路径或网址。' },
-    imageLayout: { type: 'string', enum: ['left', 'right', 'full'], description: '仅 PPT 插图可选，图居左、居右或单独大图展示。' },
-    headers: { type: 'array', items: heading, description: '表头，和 rows 一起使用。' },
+    imageId: { type: 'string', description: 'Word/PPT/PDF 嵌本人 JPEG/PNG。填 xmy_mask_office_read 图片 id 或候选 readId，禁用路径、网址。' },
+    imageLayout: { type: 'string', enum: ['left', 'right', 'full'], description: '仅 PPT，左图、右图或独幅大图。' },
+    headers: { type: 'array', items: heading, description: '表头，配 rows。' },
     rows: { type: 'array', items: { type: 'array', items: { type: ['string', 'number', 'boolean', 'null'] } },
-      description: '二维数据，每行与表头等长。金额等用数字，编号用字符串，缺值用 null。' },
-    totals: { type: 'array', items: heading, description: '仅 Excel，需要合计的数值列的表头名称。' },
-    chart: { type: 'string', enum: ['bar', 'line'], description: '仅 PPT，用表格生成图表。首列分类，其余 1–4 列为数字，最多 12 行。' },
-    notes: { type: 'string', description: '仅 PPT，演讲者备注。' },
+      description: '每行与表头等长。金额用数字，编号用字符串，缺值用 null。' },
+    totals: { type: 'array', items: heading, description: 'Excel 合计数值列的表头。' },
+    chart: { type: 'string', enum: ['bar', 'line'], description: 'PPT 表转图，首列分类，另 1–4 列数字，最多 12 行。' },
+    notes: { type: 'string', description: 'PPT 演讲备注。' },
   },
 };
 const parameters = {
@@ -24,7 +24,7 @@ const parameters = {
   properties: {
     format: { type: 'string', enum: formats }, title: heading, subtitle: { type: 'string', maxLength: 140 },
     sections: { type: 'array', minItems: 1, maxItems: 100, items: section,
-      description: '每项是一个章节、PPT 内容页或 Excel 工作表。表格文件只填 heading、headers、rows 和可选 totals。CSV 只填一张表。' },
+      description: '每项一章、PPT 一页或一张表。表格仅填 heading、headers、rows，可选 totals。CSV 限一表。' },
   },
 };
 
@@ -104,8 +104,8 @@ const failure = (code, reply) => result({ delivery: 'not_submitted', code, reply
 
 export function createOfficeTool({ pluginDir, workspace, submit, prepareImages }) {
   return {
-    name: 'xmy_mask_office', label: '制作并发送办公文件',
-    description: '在本人工作区新建并发送可编辑的 PowerPoint、Word、Excel 或 PDF、CSV、Markdown、TXT 文件到当前微信。按需求写完整内容，每份文件调用一次。submitted 后不要重复发送，仅在文件全部提交且没有待答问题时用 NO_REPLY 结束。',
+    name: 'xmy_mask_office', label: '制作并发送文件',
+    description: '在本人工作区生成可编辑 PowerPoint、Word、Excel 或 PDF、CSV、Markdown、TXT，发回当前微信。每份写全、调用一次。submitted 后勿重发。仅全部提交且无待答问题时用 NO_REPLY。',
     parameters,
     async execute(_id, input, signal) {
       const reason = validate(input);

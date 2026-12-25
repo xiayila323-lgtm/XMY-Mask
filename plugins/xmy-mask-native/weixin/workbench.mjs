@@ -32,37 +32,48 @@ export function createWorkbenchReplies(workbench, renderWechatText) {
   const pending = new Map();
   const turnKey = (session, id) => id ? digest('turn', session, id) : session;
   const receipt = (account, peer, id, content) => digest('sent', account, peer, id, content);
+  const balanceKey = (owner, sessionId) =>
+    digest('balance', owner.sessionKey, sessionId, owner.savedAt, owner.storageKey);
   function keep(key, row) {
     pending.delete(key);
     if (pending.size >= 1024) pending.delete(pending.keys().next().value);
     pending.set(key, row);
   }
   return {
+    // A direct lookup skips the model transcript. Retain only the numeric
+    // receipt for this chat, never an authorization decision or a phone.
+    lastBalance(owner, sessionId) {
+      const key = balanceKey(owner, sessionId);
+      const row = pending.get(key);
+      if (row?.expires > Date.now()) return row.balance;
+      pending.delete(key);
+    },
     begin(owner, sessionId, runId, continued = false) {
       const key = turnKey(owner.sessionKey, runId);
       const prior = continued && pending.get(key);
       const carry = prior && prior.sessionId === sessionId && prior.owner.savedAt === owner.savedAt
-        ? replyUsage(prior.reply?.usage) ?? prior.carry : undefined;
+        ? prior.reported ?? prior.carry : undefined;
       keep(key, { owner, sessionId, carry });
     },
-    capture(sessionKey, sessionId, runId, text, usage) {
+    capture(sessionKey, sessionId, runId, text, usage, balance) {
       const turn = pending.get(turnKey(sessionKey, runId)) ?? pending.get(sessionKey);
-      if (!turn || !runId || (sessionId && turn.sessionId !== sessionId) ||
+      if (!turn || !runId || turn.reply?.balance !== undefined || (sessionId && turn.sessionId !== sessionId) ||
           (turn.reply && turn.reply.id !== runId)) return;
       // A second final hook without usage must not erase the reported total.
       if (!usage && turn.reply?.usage && text) return;
       turn.reply = undefined;
-      if (typeof text !== 'string' || !text.trim() || text.trim() === 'NO_REPLY') return;
-      // A withheld draft has no send receipt of its own. Count its reported
-      // usage once with the eventual reply, even if two hooks see that reply.
-      const current = turn.carry && replyUsage(usage);
-      if (current) usage = {
+      // Even a cancelled draft can report model usage without final text.
+      // Rebuild from the previous flush, not from another hook on this run.
+      const current = replyUsage(usage);
+      if (turn.carry && current) usage = {
         input: current.input_tokens + turn.carry.input_tokens,
         output: current.output_tokens + turn.carry.output_tokens,
         total: current.total_tokens + turn.carry.total_tokens,
       };
+      if (current) turn.reported = turn.carry ? replyUsage(usage) : current;
+      if (typeof text !== 'string' || !text.trim() || text.trim() === 'NO_REPLY') return;
       const rendered = Promise.resolve().then(() => renderWechatText(text)).then(value => digest(value)).catch(() => undefined);
-      turn.reply = { id: runId, rendered, usage, expires: Date.now() + 120_000 };
+      turn.reply = { id: runId, rendered, usage, balance, expires: Date.now() + 120_000 };
     },
     async sending(owner, runId, content, queued) {
       const exact = turnKey(owner.sessionKey, runId);
@@ -75,7 +86,7 @@ export function createWorkbenchReplies(workbench, renderWechatText) {
       // Queued sendText emits its own Tencent receipt without a run ID.
       const id = receipt(owner.accountId, owner.fromUserId, queued ? undefined : runId, content);
       if (pending.has(id)) pending.delete(id); // indistinguishable receipts
-      else keep(id, { owner: turn.owner, reply });
+      else keep(id, { owner: turn.owner, sessionId: turn.sessionId, reply });
     },
     sent(event, context) {
       const runId = event.runId ?? context.runId;
@@ -85,6 +96,9 @@ export function createWorkbenchReplies(workbench, renderWechatText) {
       if (!row) return;
       pending.delete(id);
       if (event.success === true && row.reply.expires > Date.now()) {
+        if (Number.isFinite(row.reply.balance)) {
+          keep(balanceKey(row.owner, row.sessionId), { balance: row.reply.balance, expires: Date.now() + 15 * 60_000 });
+        }
         workbench.assistantMessage(row.owner, { id: row.reply.id, content: event.content, usage: row.reply.usage });
       }
     },

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { loadWechatRole, nativeSessionWorkspace, wechatToolBoundary } from '../plugins/xmy-mask-native/weixin/managed-turn.mjs';
+import { compactWechatToolSearch, loadWechatRole, nativeSessionWorkspace, wechatToolBoundary } from '../plugins/xmy-mask-native/weixin/managed-turn.mjs';
 
 function fixture(t) {
   const state = realpathSync(mkdtempSync(join(tmpdir(), 'mask-role-')));
@@ -27,6 +27,29 @@ function fixture(t) {
   };
   return { state, root, cfg, key, workspace, load };
 }
+
+test('only large native search catalogues shrink on WeChat transcript write, never the live result', t => {
+  const { cfg, key } = fixture(t);
+  const settings = cfg.plugins.entries['xmy-mask-native'].config;
+  const ctx = { agentId: 'mask', sessionKey: key('one') };
+  const tools = ['read', 'edit'].map(name => ({ id: 'openclaw:core:' + name, name, label: name,
+    input: '{path:string}', source: 'openclaw', sourceName: 'core', description: 'usage '.repeat(210) }));
+  const content = [{ type: 'text', text: JSON.stringify(tools) }];
+  const message = { role: 'toolResult', toolName: 'tool_search', toolCallId: 'call', content, details: tools };
+  const before = structuredClone(message);
+  const run = (overrides = {}, context = ctx) => compactWechatToolSearch({ message: { ...message, ...overrides } }, context, settings);
+  const saved = run().message;
+  assert.deepEqual(message, before);
+  assert.equal(saved.toolCallId, 'call');
+  assert.deepEqual(JSON.parse(saved.content[0].text).tools.map(t => t.id), tools.map(t => t.id));
+  assert.ok(saved.content[0].text.length < content[0].text.length / 5);
+  assert.equal(run({}, { ...ctx, sessionKey: key('other') }), undefined);
+  assert.equal(run({}, { ...ctx, agentId: 'main' }), undefined);
+  assert.equal(run({}, { ...ctx, sessionKey: 'agent:mask:dashboard:private' }), undefined);
+  for (const overrides of [{ toolName: 'dispatch_action' }, { isError: true }, { content: [...content, ...content] },
+    { content: [{ type: 'text', text: JSON.stringify([{ ...tools[0], product: '云南' }, tools[1]]) }] },
+    { content: [{ type: 'text', text: 'broken'.repeat(300) }] }]) assert.equal(run(overrides), undefined);
+});
 
 test('existing and new WeChat workspaces share role updates and rollback without rewriting personal files', async t => {
   const { root, workspace, load } = fixture(t);

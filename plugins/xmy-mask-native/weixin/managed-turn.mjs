@@ -45,6 +45,25 @@ function isWechatSession(agentId, key, settings) {
 
 const hostTools = new Set(['gateway', 'openclaw', 'plugins', 'nodes', 'computer', 'terminal', 'portal', 'secrets', 'process']);
 
+// Only the transcript copy of a native tool catalogue needs an index. The
+// model executing this search still gets the full, current descriptions.
+export function compactWechatToolSearch({ message, isSynthetic }, ctx, settings) {
+  if (message?.toolName !== 'tool_search' || message.role !== 'toolResult' || isSynthetic || message.isError ||
+      !isWechatSession(ctx.agentId, ctx.sessionKey, settings) || message.content?.length !== 1) return;
+  const block = message.content[0];
+  if (block?.type !== 'text' || typeof block.text !== 'string' || block.text.length < 1500) return;
+  let tools;
+  try { tools = JSON.parse(block.text); } catch { return; }
+  if (!Array.isArray(tools) || !tools.length || !tools.every(t =>
+    t?.source === 'openclaw' && typeof t.id === 'string' && t.id.startsWith('openclaw:') &&
+    typeof t.name === 'string' && typeof t.description === 'string' && typeof t.input === 'string' &&
+    Object.keys(t).every(k => ['id', 'source', 'sourceName', 'name', 'label', 'description', 'input', 'output'].includes(k)))) return;
+  const index = tools.map(({ id, name, label }) => ({ id, name, label }));
+  const text = JSON.stringify({ tools: index, note: '历史工具索引，参数按需用 tool_describe 查看。' });
+  if (text.length >= block.text.length) return;
+  return { message: { ...message, content: [{ ...block, text }], details: index } };
+}
+
 export function wechatToolBoundary(event, ctx, settings) {
   if (!isWechatSession(ctx.agentId, ctx.sessionKey, settings)) return;
   const channel = ctx.requester?.channel ?? ctx.channelId;
