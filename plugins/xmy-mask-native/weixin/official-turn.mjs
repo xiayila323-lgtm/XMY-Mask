@@ -6,7 +6,7 @@ import { readColumbusToken } from '../columbus.mjs';
 import { trustedDelivery } from '../personal-data.mjs';
 import { createOfficeTool } from '../office/tool.mjs';
 import { createOfficeInbox } from '../office/inbox.mjs';
-import { nativeSessionWorkspace } from './managed-turn.mjs';
+import { nativeSessionWorkspace, publicWechatReply } from './managed-turn.mjs';
 import { createOfficialWechatOutput, readNativeProof, retiredAccount } from './official-output.mjs';
 import { guardText, logException, ownedAttachment, redactDiagnostic } from './output.mjs';
 import { createWorkbenchReplies, recordWechatInput } from './workbench.mjs';
@@ -465,7 +465,7 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
         (context.trigger && context.trigger !== 'user') || (context.agentId && context.agentId !== 'mask')) return;
     const failed = ['aborted', 'error', 'toolUse'].includes(event.lastAssistant?.stopReason);
     replies?.capture(context.sessionKey, event.sessionId, event.runId,
-      failed ? undefined : event.assistantTexts?.at(-1), event.usage);
+      failed ? undefined : publicWechatReply(event.assistantTexts?.at(-1)), event.usage);
   }
 
   function normalizeReplyMedia(event, context) {
@@ -474,7 +474,7 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
     const payload = event.payload;
     if (event.kind === 'final' && event.usageState) {
       const text = payload.isReasoning || payload.isCommentary || payload.isError ? undefined : payload.text;
-      replies?.capture(sessionKey, event.usageState.sessionId, event.runId ?? context.runId, text, event.usageState.usage);
+      replies?.capture(sessionKey, event.usageState.sessionId, event.runId ?? context.runId, publicWechatReply(text), event.usageState.usage);
     }
     const isFileUrl = value => typeof value === 'string' && value.startsWith('file://');
     if (![payload.mediaUrl, ...(payload.mediaUrls ?? [])].some(isFileUrl)) return;
@@ -528,13 +528,14 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
       const secrets = [config.gateway?.auth?.token, process.env.XMY_MASK_COMPANY_SERVICE_KEY,
         opc && readColumbusToken(stateDirectory), opc?.currentToken?.(), proof.token, proof.contextToken]
         .filter(value => typeof value === 'string' && value);
-      const safe = guardText(event.content, row => report?.({
+      const content = publicWechatReply(event.content);
+      const safe = guardText(content, row => report?.({
         ...row, diagnostic: redactDiagnostic(row.diagnostic, secrets),
       }), 'stock-native-send', secrets);
       // Queued replies use the core delivery hook before Tencent calls this again
       // without a session key. Carry only the exact, rendered reply to its paired peer.
       const queued = preparedByCore && !directReply;
-      let rendered = event.content;
+      let rendered = content;
       if (queued) {
         // OpenClaw sends one media item at a time and captions the first.
         // Tencent keeps that caption, but sendText filters Markdown.
@@ -557,7 +558,7 @@ export function createOfficialWechatTurn({ stateDirectory, current, resolve, ses
         try { await replies.sending(identity, queued ? ctx.runId : event.metadata.runId, rendered, queued); }
         catch { logException(report, 'workbench-message', 'Could not match WeChat reply'); }
       }
-      return safe.replaced ? { content: safe.content } : undefined;
+      return safe.replaced || content !== event.content ? { content: safe.content } : undefined;
     } catch (error) {
       logException(report, 'stock-native-send', error);
       return cancel;

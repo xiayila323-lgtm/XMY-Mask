@@ -17,7 +17,7 @@
         "agentDir": "__STATE__/agents/mask/agent",
         "model": "volcengine/doubao-seed-2-0-mini-260428",
         "fastModeDefault": true,
-        "thinkingDefault": "low",
+        "thinkingDefault": "off",
         "memory": { "search": { "rememberAcrossConversations": false } }
       }
     }

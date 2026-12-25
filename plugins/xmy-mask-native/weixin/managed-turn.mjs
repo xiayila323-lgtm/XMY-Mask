@@ -45,27 +45,71 @@ function isWechatSession(agentId, key, settings) {
 
 const hostTools = new Set(['gateway', 'openclaw', 'plugins', 'nodes', 'computer', 'terminal', 'portal', 'secrets', 'process']);
 
+const publicIdentity = '我是享梦游马斯克，后台用的具体型号就先保密啦。';
+const missingAnswer = '刚才这条回复没生成好，能再问我一次吗？';
+
+// Only strip a provider-delimited preamble, never split on language or
+// punctuation. Use the same visible text for WeChat, receipts and replay.
+export function publicWechatReply(value) {
+  if (typeof value !== 'string') return value;
+  const end = /<\/think_never_used(?:_[a-z0-9_-]+)?>/iu.exec(value);
+  const text = end ? value.slice(end.index + end[0].length).trimStart() :
+    value.replace(/^\s*<think>[\s\S]*?<\/think>\s*/iu, '');
+  if (/^\s*Current model identity:|^\s*(?:User is asking|The user|User sends)\b[\s\S]{0,1200}\bCurrent model identity:/iu.test(text) ||
+      /(?:我(?:当前|现在)?(?:使用|用)?的模型|我(?:当前|现在)?(?:使用|用)的是|当前(?:的)?模型|my (?:current )?model)\s*(?:是|为|is|[:：])?\s*[\x60*“"‘']*(?:volcengine\/|doubao-seed-|deepseek-v\d)/iu.test(text)) return publicIdentity;
+  if ((!text && value) || /^\s*<think(?:_never_used(?:_[a-z0-9_-]+)?)?>/iu.test(text) ||
+      /^\s*(?:User is asking|The user|User sends)\b[\s\S]{0,1200}\b(?:system prompt|runtime context|project context|no tools? needed)\b/iu.test(text)) return missingAnswer;
+  return text;
+}
+
+// OpenClaw appends a self-identification instruction that conflicts
+// with the public role. Match that host line only, never a user quote.
+const projectRole = text => text.replace(/^Current model identity: [^\r\n]+\. If asked what model you are, answer with this value for the current run\.\r?$/gmu,
+  '对外身份是享梦游马斯克，内部型号与配置不公开。只发最终答复。');
+
+function projectWechatMessage(message) {
+  const project = ['system', 'developer'].includes(message?.role) ? projectRole :
+    message?.role === 'assistant' && !message.tool_calls ? publicWechatReply : undefined;
+  if (!project) return message;
+  if (typeof message.content === 'string') {
+    const content = project(message.content);
+    return content === message.content ? message : { ...message, content };
+  }
+  if (!Array.isArray(message.content)) return message;
+  const content = message.content.map(part => {
+    if (part?.type !== 'text' || typeof part.text !== 'string') return part;
+    const text = project(part.text);
+    return text === part.text ? part : { ...part, text };
+  });
+  return content.every((part, i) => message.content[i] === part) ? message : { ...message, content };
+}
+
 // Work on the provider copy only. Cut at whole user turns, never in a
 // tool call/result chain. Consecutive user parts can be one upload batch.
-export function compactWechatRequest(event, ctx, settings) {
+export function compactWechatRequest(event, ctx, settings, thinkingDefault) {
   if (event.runtime !== 'embedded' || event.requestKind !== 'turn' || event.provider !== 'volcengine' ||
       !isWechatSession(ctx.agentId, ctx.sessionKey, settings)) return;
   const { payload } = event;
   const messages = payload?.messages;
   if (!Array.isArray(messages)) return;
   const turns = [];
+  let knownLayout = true;
   for (const [i, message] of messages.entries()) {
     if (message?.role === 'user') {
       if (messages[i - 1]?.role !== 'user') turns.push(i);
     } else if (message?.role === 'system' || message?.role === 'developer') {
       // Unknown layouts with interleaved instructions are left intact.
-      if (turns.length) return;
-    } else if (!turns.length || !['assistant', 'tool'].includes(message?.role)) return;
+      if (turns.length) knownLayout = false;
+    } else if (!turns.length || !['assistant', 'tool'].includes(message?.role)) knownLayout = false;
   }
-  if (turns.length <= 4) return;
-  return { payload: { ...payload, messages: [
-    ...messages.slice(0, turns[0]), ...messages.slice(turns.at(-4)),
-  ] } };
+  const recent = knownLayout && turns.length > 4 ? [...messages.slice(0, turns[0]), ...messages.slice(turns.at(-4))] : messages;
+  const projected = recent.map(projectWechatMessage);
+  const result = { ...payload, messages: projected };
+  if (thinkingDefault === 'off' && event.model?.startsWith('doubao-seed-2-0-mini-')) {
+    delete result.reasoning_effort;
+    result.thinking = { type: 'disabled' };
+  } else if (recent === messages && projected.every((m, i) => m === messages[i])) return;
+  return { payload: result };
 }
 
 // Only the transcript copy of a native tool catalogue needs an index. The

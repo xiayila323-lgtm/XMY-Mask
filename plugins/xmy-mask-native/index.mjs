@@ -304,7 +304,8 @@ function registerShared(api, config) {
     api.on('before_tool_call', (event, context) => wechatToolBoundary(event, context, config));
     api.on('tool_result_persist', (event, context) => compactWechatToolSearch(event, context, config));
     if (config.officialTransport && api.config.plugins?.entries?.['xmy-mask-native']?.hooks?.allowModelRequest === true) {
-      api.on('before_model_request', (event, context) => compactWechatRequest(event, context, config));
+      api.on('before_model_request', (event, context) =>
+        compactWechatRequest(event, context, config, api.config.agents?.entries?.mask?.thinkingDefault));
     }
   }
 

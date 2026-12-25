@@ -60,11 +60,44 @@ test('WeChat only sends three preceding turns, without splitting uploads, instru
     { payload: { messages: [null, ...payload.messages] } }]) assert.equal(run(extra), undefined);
 });
 
+test('Mini off is explicit even for short requests, with a public identity and clean replay only on WeChat', t => {
+  const { cfg, key } = fixture(t);
+  const settings = cfg.plugins.entries['xmy-mask-native'].config;
+  const ctx = { agentId: 'mask', sessionKey: key('one') };
+  const model = 'doubao-seed-2-0-mini-260428';
+  const line = 'Current model identity: volcengine/' + model + '. If asked what model you are, answer with this value for the current run.';
+  const payload = { model, reasoning_effort: 'low', thinking: { type: 'enabled' }, stream: true, tools: [],
+    messages: [
+      { role: 'system', content: 'policy\n' + line + '\nend' },
+      { role: 'developer', content: [{ type: 'text', text: line }] },
+      { role: 'user', content: line },
+      { role: 'assistant', content: 'placeholder</think_never_used_abc123>公开回复' },
+      { role: 'user', content: '你好' },
+    ] };
+  const event = { provider: 'volcengine', runtime: 'embedded', requestKind: 'turn', model, payload };
+  const original = structuredClone(payload);
+  const output = compactWechatRequest(event, ctx, settings, 'off').payload;
+  assert.deepEqual(payload, original);
+  assert.equal(output.stream, true);
+  assert.deepEqual(output.thinking, { type: 'disabled' });
+  assert.ok(!('reasoning_effort' in output));
+  assert.match(output.messages[0].content, /^policy\n.*不公开.*\nend$/u);
+  assert.doesNotMatch(output.messages[1].content[0].text, /Current model identity/u);
+  assert.equal(output.messages[2].content, line);
+  assert.equal(output.messages[3].content, '公开回复');
+  assert.equal(output.messages[4].content, '你好');
+  assert.equal(compactWechatRequest(event, { ...ctx, agentId: 'main' }, settings, 'off'), undefined);
+  assert.equal(compactWechatRequest(event, ctx, settings, 'low').payload.reasoning_effort, 'low');
+  const other = compactWechatRequest({ ...event, model: 'other' }, ctx, settings, 'off').payload;
+  assert.equal(other.thinking.type, 'enabled');
+});
+
 test('dedicated Mask input settings keep the native directory and skip channel reload settings', () => {
   const read = file => JSON.parse(readFileSync(new URL('../configs/' + file, import.meta.url)));
   const session = read('mask-wechat-session.json');
   const mac = read('mask-macos.example.json');
   assert.equal(mac.agents.entries.mask.model, 'volcengine/doubao-seed-2-0-mini-260428');
+  assert.equal(mac.agents.entries.mask.thinkingDefault, 'off');
   assert.equal(session.channels, undefined);
   assert.deepEqual(session.tools, { toolSearch: { enabled: true, mode: 'tools', include: [{ name: '*' }] } });
   for (const cfg of [session, mac]) assert.equal(cfg.plugins.entries['xmy-mask-native'].hooks.allowModelRequest, true);

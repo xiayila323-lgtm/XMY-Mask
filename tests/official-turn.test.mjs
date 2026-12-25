@@ -191,6 +191,71 @@ test('same-session replies keep their own usage across out-of-order sends and qu
   assert.deepEqual(rows[2], { id: 'queued', content: message.content, usage: { input: 30, output: 2 } });
 });
 
+test('WeChat direct and queued replies retain only public text with the exact confirmed usage', async t => {
+  const rows = [], reports = [];
+  const f = fixture(undefined, {
+    report: row => reports.push(row),
+    workbench: { assistantMessage(_owner, row) { rows.push(row); } },
+  });
+  t.after(() => rmSync(f.state, { recursive: true, force: true }));
+  const to = 'peer-one', sessionKey = key('one', to);
+  const transport = { channelId: channel, accountId: 'one' };
+  const hidden = /TEST_HIDDEN|TEST_MODEL|think_never_used|User is asking|Current model identity|volcengine|doubao-seed/iu;
+  for (const queued of [false, true]) {
+    for (const text of [
+      'TEST_HIDDEN_A</think_never_used_123456>\n\n周六九点见。',
+      'User is asking: TEST_HIDDEN_B.\nCurrent model identity: TEST_MODEL_B.',
+      '我当前使用的模型是 volcengine/doubao-seed-2-0-mini-000000。',
+    ]) {
+      const runId = crypto.randomUUID(), usage = { input: rows.length + 1, output: 4 };
+      await f.incoming('one', {}, runId);
+      let content = text;
+      if (queued) {
+        const normalized = f.hooks.normalizeReplyMedia({ channel, sessionKey, runId, kind: 'final',
+          payload: { text }, usageState: { sessionId: 'session-one', usage } }, transport);
+        assert.ok(!normalized?.cancel);
+        const core = await f.hooks.sending({ to, content: normalized?.payload?.text ?? text },
+          { ...transport, sessionKey, conversationId: to, runId });
+        assert.ok(!core?.cancel);
+        content = core?.content ?? normalized?.payload?.text ?? text;
+      } else {
+        // Tencent can skip the final payload hook on the native path.
+        f.hooks.modelOutput({ runId, sessionId: 'session-one', assistantTexts: [text], usage }, { channel, sessionKey });
+      }
+      const provider = await f.hooks.sending({ to, content, metadata: queued ? { channel } : { channel, runId } }, transport);
+      assert.ok(!provider?.cancel);
+      content = provider?.content ?? content;
+      assert.ok(content.trim());
+      assert.doesNotMatch(content, hidden);
+      if (text.startsWith('TEST_HIDDEN_A')) assert.equal(content, '周六九点见。');
+      const before = rows.length;
+      const receipt = { to, content, success: true, runId: queued ? undefined : runId };
+      f.hooks.sent(receipt, transport);
+      f.hooks.sent(receipt, transport);
+      assert.deepEqual(rows.slice(before), [{ id: runId, content, usage }]);
+    }
+  }
+  assert.doesNotMatch(JSON.stringify(reports), hidden);
+});
+
+test('normal English, model comparisons and an owned file pass through WeChat unchanged', async t => {
+  const f = fixture();
+  t.after(() => rmSync(f.state, { recursive: true, force: true }));
+  const to = 'peer-one', sessionKey = key('one', to);
+  const transport = { channelId: channel, accountId: 'one' };
+  await f.incoming('one');
+  const file = join(f.saved.get(sessionKey).spawnedCwd, 'Analysis.txt');
+  const english = 'Market analysis: A three-day trip to Paris.\nDay 1: Visit the Louvre.';
+  writeFileSync(file, english);
+  for (const content of [english, '豆包和 DeepSeek 各有什么优势？这是两款模型的公开对比。']) {
+    assert.equal(await f.hooks.sending({ to, content, metadata: { channel, runId: crypto.randomUUID() } }, transport), undefined);
+    const event = { to, content, metadata: { channel, accountId: 'one', mediaUrls: [file] } };
+    assert.equal(await f.hooks.sending(event, { ...transport, sessionKey, conversationId: to }), undefined);
+    assert.equal(await f.hooks.sending(event, transport), undefined);
+  }
+  assert.equal(readFileSync(file, 'utf8'), english);
+});
+
 test('workbench errors never interrupt WeChat or include raw data in diagnostics', async () => {
   const reports = [];
   const f = fixture(undefined, {
