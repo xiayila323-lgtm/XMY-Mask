@@ -19,7 +19,7 @@ description: 专业需求需要澄清、选择数字人、筛选或加工成果�
 
 ## 派单时确定交付方式
 
-- 普通查询省略 `delivery`，微信直接回传正文和可发附件。多款有独立说明的海报先给正文，选定后读对应结果正文取候选。只要文字填 `delivery="text"`，明确要全部附件填 `delivery="all"`。`action=direct` 由系统交付，不改写或重发。
+- 普通查询省略 `delivery`，系统直接回传原文及全部可发附件，多款产品也随文发海报。`action=direct` 后不改写、不重派。仅明确只要文字时填 `delivery="text"`，之后要海报可读上次结果正文取候选。
 - 明确要求你另行筛选、比较或加工才填 `delivery="compose"`。例如“查个团再写一段客户回复”，只委托查团，按 `sourceText` 写回复。只要 PPT 就按 `xmy-office` 制作并只交付 PPT。
 - 需要筛选附件时，用 `candidates` 的 `label`、`source` 对应条件。归属不明或 `viewOnly` 不发。用 `xmy_mask_send_media` 一次提交同一 `batch` 选好的 `indices`。按 `mediaNotice` 提示缺件，提交不代表已收件。
 

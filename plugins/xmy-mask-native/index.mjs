@@ -109,17 +109,14 @@ async function opcMaterial(opc, { capabilityId, result, batches, signal, deliver
     const target = i < sendable.length && action === 'completed' ? { index: i + 1 } : { viewOnly: true };
     return { ...target, kind: image ? 'image' : 'file', label: hint(info?.label ?? name), source: hint(info?.source) };
   });
-  // For multi-product replies, let the owner choose from the original text
-  // before downloading a gallery. Keep file-only deliverables intact.
-  const pickLater = delivery === 'direct' && sourceText && mediaUrls.length > 1 &&
-    new Set(mediaUrls.map(url => mediaHints?.get(url)?.source).filter(Boolean)).size > 1;
-  const held = delivery === 'text' ? sendable.length : pickLater ? mediaUrls.length : 0;
+  // Only a text-only request defers delivery. Product captions are not a filter.
+  const held = delivery === 'text' ? sendable.length : 0;
   await rememberResult({ name: hint(opc.nameFor(capabilityId)), sourceText, items, candidates, held });
   signal?.throwIfAborted();
   if (!items.length) return material;
-  if (action !== 'completed' || sendable.length === held) return { ...material, candidates };
+  if (action !== 'completed' || held || !sendable.length) return { ...material, candidates };
   const batch = randomBytes(9).toString('base64url');
-  batches.set(batch, sendable.slice(held));
+  batches.set(batch, sendable);
   return { ...material, batch, candidates };
 }
 
@@ -163,7 +160,7 @@ function companyTools(config, { binding, assertBusiness, wechatOwner, assertNati
         capabilityId: { type: 'string', maxLength: 160 },
         capability_id: { type: 'string', maxLength: 160 },
         ...(opc && { delivery: { type: 'string', enum: ['direct', 'text', 'all', 'compose'],
-          description: '默认 direct，多款先给正文。只要文字用 text，要全套附件用 all。明确要你再筛选、比较或制作才用 compose。' } }),
+          description: '默认 direct 直发原文及全部可发附件，兼容 all。只要文字用 text。明确要求另行筛选、比较或制作才用 compose。' } }),
         ...(opc && prepareImages && { imageIds: {
           type: 'array', minItems: 1, maxItems: 9, uniqueItems: true, items: { type: 'string' },
           description: '修图或参考图仅按序填本次指定的本人原图 id（xmy_mask_office_read）或候选 readId。禁用路径、链接。纯文本省略。',
@@ -377,7 +374,7 @@ function registerShared(api, config) {
           '非严格选团可请哥伦布列相近产品并注明差异。周边玩法自己答，区分建议和行程。',
           '保留本项原话、偏好和更正，不传身份或整段聊天。人选不明或问名单才查 xmy_mask_capabilities。',
           '只派一次。仅本轮提示在途才等，历史 pending 不算。问进度不重派。超时或失败不承诺回传，明确再试就新派。direct 由系统交付。',
-          '只要文字用 delivery=text，全套附件用 all，另行加工才用 compose。本人原件用 xmy_mask_office_read，空参找近期成果，id 读，question 核图。',
+          '默认直发原文和全部可发附件。只要文字用 delivery=text，另行加工才用 compose。追问海报先用 xmy_mask_office_read 找本人原件，空参列出，id 读，question 核图。',
           '按 sourceText 答，xmy_mask_send_media 一次交付同批匹配项。只要文字或归属不明不发图。按 mediaNotice 说明，失败不等于无产品。',
           '提问或交办就直接答或交付。闲聊不揽活，可主动延伸话题。被打趣就接梗，不推销功能或试探来意。真好奇就问，不必每次都以提问结尾。',
         ].join('\n'),

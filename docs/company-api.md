@@ -51,7 +51,7 @@
 - 修图或带参考图时，`xmy_mask_dispatch` 额外接收有序的 `imageIds`，取本人 `xmy_mask_office_read` 返回的图片 id 或可交付候选的 readId。沿用 OPC 客户端上限，1 至 9 张，每张最多 20 MiB。普通文字派单省略该字段，不会自动附带微信图片。
 - 校验会话、文件来源、版本和图片类型后，按顺序调用 `POST /api/v1/studio/uploads/media?file_name=image-1.png&file_size=...&mime_type=image%2Fpng&purpose=chat-attachment`。复用 OPC 登录和公司头，`Content-Type: application/octet-stream`，请求体为收到的文件原始字节，不转码。全部成功才向 `chat/stream` 增加 `attachments`，每项的 `content` 使用上传返回的 `media.url`。处理成图时排除原图和预览地址。某张上传失败时不派单，先前上传的附件可能保留在 OPC。不要使用私人照片做共享测试账号的联调。
 - 先补齐关键条件，只派当前需求。普通微信合并消息入口调用 `xmy_mask_dispatch` 时默认 `delivery=direct`。收到 SSE 最终结果后沿用可见内容提取、敏感信息过滤、收件人与工作区校验，直接回传正文和可发送的附件。上游追问直接回传问题。工具状态 `direct` 表示由系统负责交付，不是微信送达回执。
-- `delivery=text` 只回正文，`all` 回正文与全部可发附件。默认模式下，当不同海报关联多段不同的产品说明时先给正文。选定后在同一微信会话用 `xmy_mask_office_read` 读该结果正文，取得本轮的待选批次，无需再派单。未分组的图片按数字人最终输出交付。本人临时索引有时效，重载后不保留。
+- 默认 `direct` 与兼容参数 `all` 都回原文及全部可发附件。多款产品各自附图也直接交付，长任务完成后沿用同一规则。仅明确只要文字时才用 `delivery=text`。之后索要暂存的海报，在同一微信会话用 `xmy_mask_office_read` 读该结果正文取得待选批次，无需再派单。本人临时索引有时效，重载后不保留。
 - 主理人明确要求另做筛选、对比、改写或制作时用 `delivery=compose`。通过 `sourceText` 和 `candidates` 按实际结果处理。引用、语音等由原生直接处理的消息仍沿用模型工具回执路径。进度、正文和附件不重复发送。
 - `xmy_mask_dispatch` 通过 `candidates` 提供附件的类型、标题和同组正文摘录。登记成功时每项带 `readId`。有可发送的候选时才返回 `batch` 以及对应的 `index`。产品归属冲突或需要补充信息的附件标记为 `viewOnly`，只供核对，不进入发送批次。
 - 所有数字人共用 `xmy_mask_office_read`。传入 `{"id":"<readId>"}` 可查看原件。空参列出本人近期的正文、候选和工作区文件，用 `cursor` 接续 `nextCursor`，用 `offset` 接续正文的 `nextOffset`。PDF 等返回 `nativeFile` 供原生工具继续处理。查看不发消息、不重新派单。签名链接不提供给模型或工作台。

@@ -820,9 +820,24 @@ test('WeChat delivers the OPC original once, keeps it readable, and observes tex
     row.accountId === b.accountId && row.session.key === key(b)));
 });
 
-test('multiple tours wait for a poster choice, reuse the original result, or send all when requested', async t => {
+test('multiple tours deliver the original text and all sendable posters once by default and with explicit all', async t => {
   const f = await directOpc(t);
-  await f.ask('比较两个团');
+  for (const delivery of [undefined, 'all']) {
+    const start = f.sent.length;
+    await f.ask('比较两个团', delivery);
+    const [text, ...images] = f.sent.slice(start).flatMap(row => row.payloads);
+    assert.deepEqual(text, { text: '杭州起止 5990 元\n\n长沙起止 4980 元' });
+    assert.deepEqual(images.map(p => readFileSync(p.mediaUrl, 'utf8')), f.sources);
+  }
+  assert.deepEqual(f.actions, ['direct', 'direct']);
+  assert.equal(f.calls.length, 2);
+  assert.deepEqual(f.inspections, []);
+  assert.deepEqual(f.delivery, []);
+});
+
+test('explicit text-only delivery keeps multiple tours available for a later poster choice without redispatch', async t => {
+  const f = await directOpc(t);
+  await f.ask('比较两个团', 'text');
   const original = '杭州起止 5990 元\n\n长沙起止 4980 元';
   assert.deepEqual(f.sent.flatMap(row => row.payloads), [{ text: original }]);
   assert.deepEqual(f.downloads, []);
@@ -844,19 +859,18 @@ test('multiple tours wait for a poster choice, reuse the original result, or sen
   assert.equal(f.calls.length, 1);
   assert.deepEqual(f.downloads, [f.sources[1]]);
   assert.deepEqual(f.delivery.map(p => readFileSync(p.mediaUrl, 'utf8')), [f.sources[1]]);
-  await f.ask('比较两个团', 'all');
-  assert.equal(f.calls.length, 2);
-  assert.deepEqual(f.sent[1].payloads, [{ text: original }]);
-  assert.deepEqual(f.sent.slice(2).flatMap(row => row.payloads).map(p => readFileSync(p.mediaUrl, 'utf8')), f.sources);
 });
 
-test('a delayed OPC original bypasses a second model run and never reaches a replacement session', async t => {
+test('delayed OPC text and grouped posters bypass a second model run and never reach a replacement session', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let finish;
-  const f = await directOpc(t, () => new Response(new ReadableStream({
+  const f = await directOpc(t, (_, sources) => new Response(new ReadableStream({
     pull(controller) {
       finish = () => {
-        controller.enqueue(Buffer.from('event: final_summary\ndata: {"message_id":"final","content":"回执正文"}\n\nevent: done\ndata: {"ok":true}\n\n'));
+        const summary = { message_id: 'final', display_messages: sources.map((url, i) => ({
+          content: '海南线路' + (i + 1), media: [{ type: 'image', url }],
+        })) };
+        controller.enqueue(Buffer.from('event: final_summary\ndata: ' + JSON.stringify(summary) + '\n\nevent: done\ndata: {"ok":true}\n\n'));
         controller.close();
       };
       t.mock.timers.tick(20_000);
@@ -869,16 +883,21 @@ test('a delayed OPC original bypasses a second model run and never reaches a rep
   finish();
   await first;
   await f.flushNext(false);
-  assert.equal(f.sent.length, 2);
-  assert.deepEqual(f.sent[1].payloads, [{ text: '回执正文' }]);
+  const [text, ...images] = f.sent.slice(1).flatMap(row => row.payloads);
+  assert.deepEqual(text, { text: '海南线路1\n\n海南线路2\n\n海南线路3' });
+  assert.deepEqual(images.map(p => readFileSync(p.mediaUrl, 'utf8')), f.sources);
+  assert.deepEqual(f.inspections, []);
   assert.equal(f.calls.length, 1);
+  const delivered = f.sent.length;
   await f.ask('另一条线路');
+  assert.equal(f.sent.length, delivered + 1);
   const job = f.onCompletion();
   finish();
   await job;
   f.entry.sessionId = 'replacement';
   await f.flushNext(false);
-  assert.equal(f.sent.length, 3);
+  assert.equal(f.sent.length, delivered + 1);
+  assert.deepEqual(f.downloads, f.sources);
   assert.equal(f.calls.length, 2);
   assert.deepEqual(f.actions, ['pending', 'pending']);
 });
